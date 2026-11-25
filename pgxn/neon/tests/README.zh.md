@@ -16,13 +16,16 @@ cc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 cc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
   -fno-omit-frame-pointer tests/lfc_prewarm_task_test.c -o /tmp/lfc-task-test
 /tmp/lfc-task-test
+cc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -fno-omit-frame-pointer tests/lfc_access_tracker_test.c -o /tmp/lfc-access-test
+/tmp/lfc-access-test
 ```
 
 描述符测试使用真实多进程和 VFS，覆盖 unlink/recreate 后旧 fd 继续存在、多个退役代次、正常/未清理退出、关闭失败与计数溢出。它只证明描述符记账边界，不证明内核异步 writeback 或物理预算释放。
 
 ## 真实 PG17/18 后端组件
 
-`lfc_pg_probe.c` 直接包含本仓 `file_cache.c`；驱动还编译本仓的 `hll.c` 和 `neon_utils.c`。页面 LSN 接口不可达，预取默认报错；测试显式选择的受控模式只校验原请求/回包的标签及顺序，或等待取消，不产生页面、不访问网络。编译时仅将 worker 库路径指向本夹具，产品默认仍为 `neon`。不使用旧业务镜像，测试模块不进入发行 Makefile。
+`lfc_pg_probe.c` 直接包含本仓 `file_cache.c`；驱动还编译本仓的 `hll.c` 和 `neon_utils.c`。预取默认报错；受控网络接口只校验原请求/空回包的标签及顺序，或等待取消。VFS 用例另外为夹具自身的固定 relation 提供合成页面和固定 LSN，调用原读/写/预取路径，不推测真实 Neon 数据历史、不访问网络。编译时仅将 worker 库路径指向本夹具，产品默认仍为 `neon`。不使用旧业务镜像，测试模块不进入发行 Makefile。
 
 在独立 Linux 构建根准备从准确 Neon gitlink 构建安装的 `headers-pg17/`、`headers-pg18/`，并建立 `evidence/`。需要 `cc`、libcurl 开发库、Python3、runuser、nobody 用户，以及创建专用非特权 PG 测试实例的权限。指定一个尚不存在的测试根：
 
@@ -33,6 +36,8 @@ python3 -B pgxn/neon/tests/lfc_pg_component.py /path/to/build-root /tmp/new-lfc-
 驱动从实际 `pg_config` 取得编译参数，复制指定 PG 安装到新测试根，以 nobody 启动 Unix socket 专用实例；不使用 TCP 端口监听。覆盖真实写读、非零缩小、关闭后的旧 inode 与跨后端 fd、显式/退出清理、重开、禁止关闭后预热重开，以及原排他锁内 open 失败。这里通过测试入口调用原 assign hook，不声称验证完整配置传播或 Pageserver/Guest 链。
 
 测试输出包含准确范围。`descriptor_drain.status=drained` 只说明本 boot 内计数覆盖的 LFC 描述符均退出；顶层 `release_proven` 和 `release_authorized` 仍为 false。父 normal/Host 预算必须等独立完整结算证明。
+
+`lfc_access_component.py` 验证原跨代同步作用域：空闲 Backend 自动关闭、中断链保持、原读/写/预取关闭重叠、递归换代不覆盖外层 fd、真实 PENDING/CV 等待取消、原 ResourceOwner 的 ERROR/FATAL 清理、有限槽复用、已 unlink 旧文件上的实际写入字节、真实 syscall 失败与 errno，以及 generation 耗尽后不回绕/重启用。预取仅在原代实际发布页面时返回成功。`synchronous_drain` 结合全部描述符及预热状态，不将信号或当前空文件当作退出证明；它仍不证明内核异步 writeback、normal 或 Host 释放。
 
 同一组件驱动还用四个真实 PG 后端共同调用原限速函数，覆盖聚合许可速率、SIGSTOP/SIGCONT 后不集中兑现旧时隙、取消后迅速退出及后继请求，不把请求许可速率写成网络层绝对带宽。
 

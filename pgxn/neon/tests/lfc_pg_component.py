@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from lfc_task_component import run_task_checks, task_receipt, quote
+from lfc_access_component import run_access_checks, run_generation_exhaustion
 
 
 class Session:
@@ -102,7 +103,13 @@ def run(root, native, major):
         sessions.append(controller)
         for name, arguments, returns in [('lfc_test_fill', 'integer', 'boolean'),
                                           ('lfc_test_read', 'integer', 'boolean'),
+                                          ('lfc_test_prefetch', 'integer', 'boolean'),
+                                          ('lfc_test_access_stage', 'integer,integer', 'void'),
+                                          ('lfc_test_access_worker', '', 'integer'),
                                           ('lfc_test_close', '', 'void'),
+                                          ('lfc_test_prior_interrupts', '', 'boolean'),
+                                          ('lfc_test_generation_max', '', 'void'),
+                                          ('lfc_test_fd_access', 'integer', 'void'),
                                           ('lfc_test_limit', 'integer', 'void'),
                                           ('lfc_test_disabled_prewarm', '', 'void'),
                                           ('lfc_test_open_failure', '', 'boolean'),
@@ -143,16 +150,9 @@ def run(root, native, major):
         assert smaller['descriptor_drain']['status'] == 'not_requested'
         controller.query('SELECT lfc_test_limit(0)')
         disabled = controller.state()
-        assert disabled['descriptor_drain']['status'] == 'pending'
-        assert disabled['descriptor_drain']['references'] == '2'
         assert disabled['current_path']['allocated_bytes'] == '0'
         assert disabled['last_reclaim']['unlink_status'] == 'succeeded'
-        retained = writer.state()
-        assert retained['caller_descriptor']['links'] == '0'
-        assert retained['caller_descriptor']['inode'] != retained['current_path']['inode']
-        writer.query('SELECT lfc_test_close()')
-        assert controller.state()['descriptor_drain']['references'] == '1'
-        reader.close()  # 真实 PG before_shmem_exit 回调。
+        # 原 barrier 唤醒空闲 Backend，无需新 SQL 或主动断开客户端。
         for _ in range(50):
             drained = controller.state()
             if drained['descriptor_drain']['status'] == 'drained':
@@ -160,6 +160,11 @@ def run(root, native, major):
             time.sleep(0.02)
         assert drained['descriptor_drain']['references'] == '0'
         assert drained['descriptor_drain']['status'] == 'drained'
+        assert drained['synchronous_drain']['status'] == 'drained'
+        assert writer.state()['caller_descriptor']['available'] is False
+        assert reader.state()['caller_descriptor']['available'] is False
+        assert writer.query('SELECT lfc_test_prior_interrupts()') == ['t']
+        reader.close()
         controller.query('SELECT lfc_test_disabled_prewarm()')
         assert controller.state()['descriptor_drain']['references'] == '0'
         controller.query('SELECT lfc_test_limit(32)')
@@ -168,6 +173,8 @@ def run(root, native, major):
         restored = controller.state()
         assert restored['enabled'] is True
         assert restored['descriptor_drain']['status'] == 'not_requested'
+        access_checks = run_access_checks(controller, writer, Session, pg, socket, port)
+        controller.query('SELECT lfc_test_limit(32)')
         # 真实动态 worker，受控预取没有任何网络/页面来源；严格校验分区回包。
         # 稀疏位图跨过空的本 worker chunk 和其他 worker 的非空 chunk。
         assert writer.query('SELECT lfc_test_fill(8)') == ['t']
@@ -337,10 +344,12 @@ def run(root, native, major):
         controller.query('SELECT lfc_test_network_mode(1)')
         assert controller.query('SELECT prewarm_result(2)') == ['00000']
         assert controller.state()['prewarm_active'] is False
+        access_checks += run_generation_exhaustion(controller, Session, pg, socket, port)
         result = {'major':major, 'status':'PASS', 'checks':[
             'PG core HMAC golden vector, actor/boot key binding and malformed tickets',
-            'real cross-backend write/read', 'nonzero shrink', 'old inode retained after unlink',
-            'no false drain from new empty file', 'explicit close', 'PG exit callback',
+            'real cross-backend write/read', 'nonzero shrink', 'idle backend automatic descriptor close',
+            'original interrupt callback preserved without recursive LFC lock',
+            'no false drain from new empty file', 'real synchronous accesses across generations',
             'disabled prewarm stays closed', 'reenable and exact bytes', 'open failure no lock recursion',
             'four-backend aggregate rate', 'no expired permits burst after SIGSTOP/SIGCONT',
             'shared limiter cancel', 'successor limiter after cancellation',
@@ -351,7 +360,7 @@ def run(root, native, major):
             'no retained parent DSM VMA after recoverable ERROR',
             'unknown worker exit retains original task', 'retained task resets only with new boot',
             'retained original ticket cannot be abandoned or superseded',
-            'old boot ticket rejected by actual SQL entry'] + task_checks,
+            'old boot ticket rejected by actual SQL entry'] + task_checks + access_checks,
             'scope':'native PG component; no Pageserver, Guest, normal or Host qualification'}
         (root/f'evidence/{native.name}-pg{major}.json').write_text(json.dumps(result, indent=2)+'\n')
         print(json.dumps(result), flush=True)

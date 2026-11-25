@@ -22,6 +22,15 @@ uint32 WAIT_EVENT_NEON_LFC_WRITE = PG_WAIT_EXTENSION;
 
 static shmem_request_hook_type previous_request;
 static shmem_startup_hook_type previous_startup;
+static process_interrupts_callback_t probe_previous_interrupts;
+static uint64 probe_interrupt_calls;
+
+static bool
+probe_interrupts(void)
+{
+    probe_interrupt_calls++;
+    return probe_previous_interrupts != NULL ? probe_previous_interrupts() : false;
+}
 
 typedef struct ProbeGrants
 {
@@ -31,6 +40,9 @@ typedef struct ProbeGrants
     uint32 network_requests;
     pid_t network_worker;
     int error_stage;
+    int access_stage;
+    int access_action;
+    pid_t access_worker;
 } ProbeGrants;
 static ProbeGrants *probe_grants;
 static BufferTag pending[8];
@@ -45,14 +57,87 @@ probe_prewarm_injection(const char *name)
                            "neon-lfc-prewarm-after-publish",
                            "neon-lfc-prewarm-after-register"};
     int stage;
+    const char *access_points[] = {"", "neon-lfc-before-read-io",
+                                  "neon-lfc-before-write-io", "neon-lfc-before-prefetch-io",
+                                  "neon-lfc-after-write-io"};
+    int access_stage, action;
     bool held = LWLockHeldByMe(lfc_lock);
     if (!held)
         LWLockAcquire(lfc_lock, LW_SHARED);
     stage = probe_grants->error_stage;
+    access_stage = probe_grants->access_stage;
+    action = probe_grants->access_action;
     if (!held)
         LWLockRelease(lfc_lock);
     if (stage > 0 && stage < lengthof(points) && strcmp(name, points[stage]) == 0)
         elog(ERROR, "isolated prewarm error at %s", name);
+    if (access_stage > 0 && access_stage < lengthof(access_points) &&
+        strcmp(name, access_points[access_stage]) == 0)
+    {
+        Assert(!held);
+        LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+        /* 只阻塞首个原执行者；其他 Backend 必须仍可操作新一代缓存。 */
+        if (probe_grants->access_worker != 0 && probe_grants->access_worker != MyProcPid)
+        {
+            LWLockRelease(lfc_lock);
+            return;
+        }
+        probe_grants->access_worker = MyProcPid;
+        LWLockRelease(lfc_lock);
+        if (action == 2)
+            elog(ERROR, "isolated LFC access error at %s", name);
+        while (action == 1 || action == 4)
+        {
+            int current;
+            CHECK_FOR_INTERRUPTS();
+            WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+                      10, PG_WAIT_EXTENSION);
+            ResetLatch(MyLatch);
+            LWLockAcquire(lfc_lock, LW_SHARED);
+            current = probe_grants->access_stage;
+            LWLockRelease(lfc_lock);
+            if (current != access_stage)
+                break;
+        }
+        if (action == 4)
+        {
+            int original = lfc_desc;
+            bool opened;
+            LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+            opened = lfc_ensure_opened();
+            LWLockRelease(lfc_lock);
+            if (opened || lfc_desc != original || lfc_local_operations == 0)
+                elog(ERROR, "nested generation change replaced live outer descriptor");
+        }
+    }
+    if (strcmp(name, "neon-lfc-after-write-io") == 0)
+        errno = ENOSPC; /* 产品必须保留原 syscall errno，不能借调试 hook 改写。 */
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_access_stage);
+Datum
+lfc_test_access_stage(PG_FUNCTION_ARGS)
+{
+    int stage = PG_GETARG_INT32(0), action = PG_GETARG_INT32(1);
+    if (stage < 0 || stage > 4 || action < 0 || action > 4)
+        elog(ERROR, "invalid isolated LFC access injection");
+    LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+    probe_grants->access_stage = stage;
+    probe_grants->access_action = action;
+    probe_grants->access_worker = 0;
+    LWLockRelease(lfc_lock);
+    PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_access_worker);
+Datum
+lfc_test_access_worker(PG_FUNCTION_ARGS)
+{
+    pid_t pid;
+    LWLockAcquire(lfc_lock, LW_SHARED);
+    pid = probe_grants->access_worker;
+    LWLockRelease(lfc_lock);
+    PG_RETURN_INT32(pid);
 }
 
 PG_FUNCTION_INFO_V1(lfc_test_error_stage);
@@ -105,6 +190,10 @@ communicator_prefetch_receive(BufferTag tag)
 XLogRecPtr
 neon_get_lwlsn(NRelFileInfo rinfo, ForkNumber forknum, BlockNumber blkno)
 {
+    /* 只给本 VFS 夹具的独立 relation/页定义固定 LSN；不推测真实 Neon
+     * 数据的历史或 Pageserver 一致性。其他输入仍明确拒绝。 */
+    if (NInfoGetRelNumber(rinfo) == 900000 && forknum == MAIN_FORKNUM && blkno < 256)
+        return InvalidXLogRecPtr;
     elog(ERROR, "isolated LFC fixture cannot infer a Neon page LSN");
     return InvalidXLogRecPtr;
 }
@@ -215,6 +304,8 @@ void _PG_init(void);
 void
 _PG_init(void)
 {
+    probe_previous_interrupts = ProcessInterruptsCallback;
+    ProcessInterruptsCallback = probe_interrupts;
     lfc_init();
     previous_request = shmem_request_hook;
     shmem_request_hook = request_shmem;
@@ -254,11 +345,66 @@ lfc_test_read(PG_FUNCTION_ARGS)
     PG_RETURN_BOOL(true);
 }
 
+PG_FUNCTION_INFO_V1(lfc_test_prefetch);
+Datum
+lfc_test_prefetch(PG_FUNCTION_ARGS)
+{
+    BlockNumber block = PG_GETARG_UINT32(0);
+    char data[BLCKSZ];
+    memset(data, (block % 251) + 1, sizeof(data));
+    PG_RETURN_BOOL(lfc_prefetch(test_relation(), MAIN_FORKNUM, block, data, UINT64_MAX));
+}
+
 PG_FUNCTION_INFO_V1(lfc_test_close);
 Datum
 lfc_test_close(PG_FUNCTION_ARGS)
 {
     lfc_close_file();
+    PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_prior_interrupts);
+Datum
+lfc_test_prior_interrupts(PG_FUNCTION_ARGS)
+{
+    uint64 before = probe_interrupt_calls;
+    LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+    ProcessInterruptsCallback();
+    LWLockRelease(lfc_lock);
+    PG_RETURN_BOOL(probe_interrupt_calls > before);
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_generation_max);
+Datum
+lfc_test_generation_max(PG_FUNCTION_ARGS)
+{
+    LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+    if (!LFC_ENABLED() || lfc_ctl->accesses.operations != 0 ||
+        lfc_ctl->descriptors.references != 1 || lfc_desc < 0 ||
+        lfc_generation != lfc_ctl->generation || lfc_ctl->prewarm_active)
+        elog(ERROR, "generation exhaustion fixture requires one idle original descriptor");
+    lfc_ctl->generation = lfc_generation = PG_UINT64_MAX;
+    LWLockRelease(lfc_lock);
+    PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_fd_access);
+Datum
+lfc_test_fd_access(PG_FUNCTION_ARGS)
+{
+    int mode = PG_GETARG_INT32(0), fd;
+    if (mode < 0 || mode > 1)
+        elog(ERROR, "invalid fixture descriptor mode");
+    LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+    if (lfc_local_operations != 0 || lfc_desc < 0 || lfc_generation != lfc_ctl->generation)
+        elog(ERROR, "descriptor fault requires idle original open descriptor");
+    fd = BasicOpenFile(lfc_path, mode == 0 ? O_RDONLY : O_WRONLY);
+    if (fd < 0)
+        elog(ERROR, "cannot open isolated descriptor for fault injection");
+    lfc_close_file();
+    lfc_desc = fd;
+    lfc_descriptor_opened(&lfc_ctl->descriptors);
+    LWLockRelease(lfc_lock);
     PG_RETURN_VOID();
 }
 

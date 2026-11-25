@@ -43,6 +43,7 @@
 #include "utils/guc.h"
 #include "utils/jsonb.h"
 #include "utils/memutils.h"
+#include "utils/resowner.h"
 #include "utils/timestamp.h"
 
 #if PG_VERSION_NUM >= 150000
@@ -59,6 +60,7 @@
 #include "bitmap.h"
 #include "file_cache.h"
 #include "lfc_descriptor_tracker.h"
+#include "lfc_access_tracker.h"
 #include "lfc_prewarm_rate.h"
 #include "lfc_prewarm_task.h"
 #include "lfc_prewarm_task_auth.h"
@@ -177,7 +179,8 @@ typedef enum LfcReclaimTrigger
 	LFC_RECLAIM_LIMIT,
 	LFC_RECLAIM_READ,
 	LFC_RECLAIM_WRITE,
-	LFC_RECLAIM_OPEN
+	LFC_RECLAIM_OPEN,
+	LFC_RECLAIM_ABORT
 } LfcReclaimTrigger;
 
 typedef enum LfcReclaimFailure
@@ -243,6 +246,7 @@ typedef struct FileCacheControl
 	bool		reclaim_exhausted;
 	LfcReclaimObservation reclaim;
 	LfcDescriptorTracker descriptors;
+	LfcAccessTracker accesses;
 	dlist_head	lru;			/* double linked list for LRU replacement
 								 * algorithm */
 	dlist_head  holes;          /* double linked list of punched holes */
@@ -310,12 +314,120 @@ static uint64 lfc_generation;
 static FileCacheControl *lfc_ctl;
 static bool lfc_do_prewarm;
 
+#define LFC_ENABLED() (lfc_ctl->limit != 0)
+
+/* 只记录原 ResourceOwner 的同步持有量，不增加文件引用或第二个执行队列。
+ * 中断回调可能递归预取；有任一旧 pin 时禁止换代复用进程内的 fd。
+ * 槽位耗尽仅跳过可选缓存，不动态扩张后端内存。 */
+#define LFC_ACCESS_OWNER_SLOTS 32
+typedef struct LfcAccessOwner
+{
+	ResourceOwner owner;
+	uint64 operations;
+	uint64 io_scopes;
+} LfcAccessOwner;
+static LfcAccessOwner lfc_access_owners[LFC_ACCESS_OWNER_SLOTS];
+static uint64 lfc_local_operations;
+static process_interrupts_callback_t lfc_previous_interrupts;
+
+static void lfc_switch_off(void);
+static void lfc_close_file(void);
+static void lfc_register_exit_cleanup(void);
+static void lfc_release_accesses(ResourceReleasePhase phase, bool isCommit,
+								 bool isTopLevel, void *arg);
+
+static LfcAccessOwner *
+lfc_access_owner(bool create)
+{
+	LfcAccessOwner *empty = NULL;
+
+	for (int i = 0; i < LFC_ACCESS_OWNER_SLOTS; i++)
+	{
+		LfcAccessOwner *slot = &lfc_access_owners[i];
+
+		if (slot->owner == CurrentResourceOwner && slot->owner != NULL)
+			return slot;
+		if (slot->operations == 0 && slot->io_scopes == 0 && empty == NULL)
+			empty = slot;
+	}
+	if (create && empty != NULL && CurrentResourceOwner != NULL)
+	{
+		empty->owner = CurrentResourceOwner;
+		return empty;
+	}
+	return NULL;
+}
+
+static bool
+lfc_prepare_access(void)
+{
+	/* 回调注册可能分配内存，必须先于持锁、pin 或 I/O。 */
+	lfc_register_exit_cleanup();
+	return lfc_access_owner(true) != NULL;
+}
+
+static void
+lfc_begin_access(void)
+{
+	LfcAccessOwner *owner = lfc_access_owner(true);
+
+	Assert(LWLockHeldByMeInMode(lfc_lock, LW_EXCLUSIVE));
+	Assert(owner != NULL);
+	lfc_access_count_add(&lfc_ctl->accesses.operations, &lfc_ctl->accesses.uncertain);
+	lfc_access_count_add(&owner->operations, &lfc_ctl->accesses.uncertain);
+	lfc_access_count_add(&lfc_local_operations, &lfc_ctl->accesses.uncertain);
+}
+
+static void
+lfc_begin_io(void)
+{
+	LfcAccessOwner *owner = lfc_access_owner(false);
+
+	Assert(LWLockHeldByMeInMode(lfc_lock, LW_EXCLUSIVE));
+	Assert(owner != NULL && owner->operations > owner->io_scopes);
+	lfc_access_count_add(&lfc_ctl->accesses.io_scopes, &lfc_ctl->accesses.uncertain);
+	lfc_access_count_add(&owner->io_scopes, &lfc_ctl->accesses.uncertain);
+}
+
+static void
+lfc_end_access(bool io)
+{
+	LfcAccessOwner *owner = lfc_access_owner(false);
+
+	Assert(LWLockHeldByMeInMode(lfc_lock, LW_EXCLUSIVE));
+	Assert(owner != NULL);
+	if (io)
+	{
+		lfc_access_count_remove(&lfc_ctl->accesses.io_scopes, 1, &lfc_ctl->accesses.uncertain);
+		lfc_access_count_remove(&owner->io_scopes, 1, &lfc_ctl->accesses.uncertain);
+	}
+	lfc_access_count_remove(&lfc_ctl->accesses.operations, 1, &lfc_ctl->accesses.uncertain);
+	lfc_access_count_remove(&owner->operations, 1, &lfc_ctl->accesses.uncertain);
+	lfc_access_count_remove(&lfc_local_operations, 1, &lfc_ctl->accesses.uncertain);
+	if (lfc_local_operations == 0 &&
+		(!LFC_ENABLED() || lfc_generation != lfc_ctl->generation))
+		lfc_close_file();
+}
+
+static bool
+lfc_process_interrupts(void)
+{
+	/* 不能关闭 CV 等待者/递归预取仍使用的 fd，也不能递归取得原锁。 */
+	if (lfc_ctl != NULL && lfc_desc >= 0 && lfc_local_operations == 0 &&
+		!LWLockHeldByMe(lfc_lock))
+	{
+		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+		if (!LFC_ENABLED() || lfc_generation != lfc_ctl->generation)
+			lfc_close_file();
+		LWLockRelease(lfc_lock);
+	}
+	return lfc_previous_interrupts != NULL ? lfc_previous_interrupts() : false;
+}
+
 bool lfc_store_prefetch_result;
 bool lfc_prewarm_update_ws_estimation;
 
 bool AmPrewarmWorker;
-
-#define LFC_ENABLED() (lfc_ctl->limit != 0)
 
 static LfcReclaimFailure
 lfc_reclaim_failure(int error)
@@ -399,7 +511,7 @@ static void lfc_prewarm_abandon_owned_reservation(void);
 static void
 lfc_close_file(void)
 {
-	if (lfc_desc >= 0)
+	if (lfc_desc >= 0 && lfc_local_operations == 0)
 	{
 		bool held = LWLockHeldByMe(lfc_lock);
 		bool closed;
@@ -419,12 +531,29 @@ static void
 lfc_close_on_exit(int code, Datum arg)
 {
 	lfc_prewarm_abandon_owned_reservation();
+	/* 正常/FATAL 退出可能跳过事务清理；先使未完成的 pin 失效，再结清
+	 * 本进程同步作用域。SIGKILL 未运行此回调时仍保留共享责任。 */
+	for (int i = 0; i < LFC_ACCESS_OWNER_SLOTS; i++)
+	{
+		ResourceOwner saved = CurrentResourceOwner;
+
+		CurrentResourceOwner = lfc_access_owners[i].owner;
+		lfc_release_accesses(RESOURCE_RELEASE_BEFORE_LOCKS, false, true, NULL);
+		CurrentResourceOwner = saved;
+	}
 	lfc_close_file();
 }
 
 static void
 lfc_register_exit_cleanup(void)
 {
+	static bool resource_callback_registered;
+
+	if (!resource_callback_registered)
+	{
+		RegisterResourceReleaseCallback(lfc_release_accesses, NULL);
+		resource_callback_registered = true;
+	}
 	if (!lfc_exit_registered)
 	{
 		before_shmem_exit(lfc_close_on_exit, 0);
@@ -454,7 +583,10 @@ lfc_switch_off(void)
 		{
 			hash_search_with_hash_value(lfc_hash, &entry->key, entry->hash, HASH_REMOVE, NULL);
 		}
-		lfc_ctl->generation += 1;
+		if (lfc_ctl->generation == PG_UINT64_MAX)
+			lfc_ctl->reclaim_exhausted = true;
+		else
+			lfc_ctl->generation += 1;
 		lfc_ctl->size = 0;
 		lfc_ctl->pinned = 0;
 		lfc_ctl->used = 0;
@@ -485,7 +617,9 @@ lfc_switch_off(void)
 		else
 		{
 			lfc_ctl->reclaim.recreate_status = 1;
-			close(fd);
+			/* 临时重建 fd 也属于原计数；close 未知不能留下一个漏记引用。 */
+			lfc_descriptor_opened(&lfc_ctl->descriptors);
+			lfc_descriptor_closed(&lfc_ctl->descriptors, close(fd) == 0);
 		}
 		lfc_ctl->reclaim.generation_after = lfc_ctl->generation;
 		/* 原 descriptor 尚未关闭；观察不会替旧 inode 增添一个新引用。 */
@@ -494,8 +628,48 @@ lfc_switch_off(void)
 		/* Wakeup waiting backends */
 		for (int i = 0; i < N_COND_VARS; i++)
 			ConditionVariableBroadcast(&lfc_ctl->cv[i]);
+		/* 仅关闭换代时唤醒原 Backend 中断链，同时释放 storage handles。
+		 * 此信号/PG barrier 的完成不是 LFC 退出回执；最终仍核真实计数。
+		 * PG 保证 Emit 不抛 ERROR/FATAL；这里不等待其他进程。 */
+		EmitProcSignalBarrier(PROCSIGNAL_BARRIER_SMGRRELEASE);
 	}
 	lfc_close_file();
+}
+
+static void
+lfc_release_accesses(ResourceReleasePhase phase, bool isCommit,
+					 bool isTopLevel, void *arg)
+{
+	LfcAccessOwner *owner;
+	bool held;
+
+	if (phase != RESOURCE_RELEASE_BEFORE_LOCKS || lfc_ctl == NULL ||
+		(owner = lfc_access_owner(false)) == NULL)
+		return;
+	if (owner->operations == 0 && owner->io_scopes == 0)
+	{
+		owner->owner = NULL;
+		return;
+	}
+	/* ERROR/FATAL 已从同步调用栈退出；不能把 PENDING 页面或旧 entry
+	 * 留给后继。先使整个可选缓存失效，随后只减本原 Owner 的已知持有量。
+	 * 不证明内核回写/normal 释放；关闭未知继续由 descriptor tracker 保留。 */
+	held = LWLockHeldByMe(lfc_lock);
+	if (!held)
+		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	if (LFC_ENABLED())
+		lfc_reclaim_begin(LFC_RECLAIM_ABORT, 0);
+	lfc_switch_off();
+	lfc_access_count_remove(&lfc_ctl->accesses.operations, owner->operations,
+							&lfc_ctl->accesses.uncertain);
+	lfc_access_count_remove(&lfc_ctl->accesses.io_scopes, owner->io_scopes,
+							&lfc_ctl->accesses.uncertain);
+	lfc_access_count_remove(&lfc_local_operations, owner->operations,
+							&lfc_ctl->accesses.uncertain);
+	memset(owner, 0, sizeof(*owner));
+	lfc_close_file();
+	if (!held)
+		LWLockRelease(lfc_lock);
 }
 
 static void
@@ -522,7 +696,11 @@ lfc_disable(char const *op)
 static bool
 lfc_maybe_disabled(void)
 {
-	return !lfc_ctl || !LFC_ENABLED();
+	bool disabled = !lfc_ctl || !LFC_ENABLED();
+
+	if (disabled && lfc_ctl != NULL && lfc_local_operations == 0)
+		lfc_close_file();
+	return disabled;
 }
 
 /*
@@ -536,6 +714,9 @@ lfc_ensure_opened(void)
 
 	if (lfc_generation != lfc_ctl->generation)
 	{
+		/* 中断中的新预取不能借换代覆盖外层尚在使用的旧 fd。 */
+		if (lfc_local_operations != 0)
+			return false;
 		lfc_close_file();
 		lfc_generation = lfc_ctl->generation;
 	}
@@ -603,7 +784,9 @@ LfcShmemInit(void)
 		}
 		else
 		{
-			close(fd);
+			/* postmaster 尚未 fork，启动临时 fd 同样核实关闭结果。 */
+			lfc_descriptor_opened(&lfc_ctl->descriptors);
+			lfc_descriptor_closed(&lfc_ctl->descriptors, close(fd) == 0);
 			lfc_ctl->limit = SIZE_MB_TO_CHUNKS(lfc_size_limit);
 		}
 
@@ -676,6 +859,14 @@ lfc_change_limit_hook(int newval, void *extra)
 		return;
 
 	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+
+	/* 代次耗尽后只能保持关闭，不能复用最后一代的 entry/fd 身份。 */
+	if ((lfc_ctl->reclaim_exhausted || lfc_ctl->generation == PG_UINT64_MAX) && new_size != 0)
+	{
+		lfc_ctl->reclaim_exhausted = true;
+		LWLockRelease(lfc_lock);
+		return;
+	}
 
 	/* Open LFC file only if LFC was enabled or we are going to reenable it */
 	if (newval == 0 && !LFC_ENABLED())
@@ -770,6 +961,9 @@ lfc_init(void)
 	 */
 	if (!process_shared_preload_libraries_in_progress)
 		neon_log(ERROR, "Neon module should be loaded via shared_preload_libraries");
+
+	lfc_previous_interrupts = ProcessInterruptsCallback;
+	ProcessInterruptsCallback = lfc_process_interrupts;
 
 
 	DefineCustomBoolVariable("neon.store_prefetch_result_in_lfc",
@@ -1791,6 +1985,8 @@ lfc_readv_select(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 
 	if (lfc_maybe_disabled())	/* fast exit if file cache is disabled */
 		return -1;
+	if (!lfc_prepare_access())
+		return -1;
 
 	CopyNRelFileInfoToBufTag(tag, rinfo);
 	tag.forkNum = forkNum;
@@ -1904,6 +2100,7 @@ lfc_readv_select(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 		}
 		generation = lfc_ctl->generation;
 		entry_offset = entry->offset;
+		lfc_begin_access();
 
 		for (int i = first_block_in_chunk_read; i < iov_last_used; i++)
 		{
@@ -1914,7 +2111,7 @@ lfc_readv_select(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 			if (BITMAP_ISSET(mask, buf_offset + i))
 				continue;
 
-			while (lfc_ctl->generation == generation)
+			while (lfc_ctl->generation == generation && LFC_ENABLED())
 			{
 				state = GET_STATE(entry, chunk_offs + i);
 				if (state == PENDING) {
@@ -1943,6 +2140,14 @@ lfc_readv_select(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 			else
 				iteration_misses++;
 		}
+		if (lfc_ctl->generation != generation || !LFC_ENABLED())
+		{
+			lfc_end_access(false);
+			LWLockRelease(lfc_lock);
+			return -1;
+		}
+		if (iteration_hits != 0)
+			lfc_begin_io();
 		LWLockRelease(lfc_lock);
 
 		Assert(iteration_hits + iteration_misses > 0);
@@ -1957,6 +2162,7 @@ lfc_readv_select(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 			first_read_offset += chunk_offs + first_block_in_chunk_read;
 
 			pgstat_report_wait_start(WAIT_EVENT_NEON_LFC_READ);
+			NEON_INJECTION_POINT("neon-lfc-before-read-io");
 
 			/* Read only the blocks we're interested in, limiting */
 			rc = preadv(lfc_desc, &iov[first_block_in_chunk_read],
@@ -1966,6 +2172,9 @@ lfc_readv_select(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 			if (rc != (BLCKSZ * nwrite))
 			{
 				lfc_disable("read");
+				LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+				lfc_end_access(true);
+				LWLockRelease(lfc_lock);
 				return -1;
 			}
 		}
@@ -1973,7 +2182,7 @@ lfc_readv_select(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 		/* Place entry to the head of LRU list */
 		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 
-		if (lfc_ctl->generation == generation)
+		if (lfc_ctl->generation == generation && LFC_ENABLED())
 		{
 			CriticalAssert(LFC_ENABLED());
 			lfc_ctl->hits += iteration_hits;
@@ -2006,11 +2215,12 @@ lfc_readv_select(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 		else
 		{
 			/* generation mismatch, assume error condition */
-			lfc_close_file();
+			lfc_end_access(iteration_hits != 0);
 			LWLockRelease(lfc_lock);
 			return -1;
 		}
 
+		lfc_end_access(iteration_hits != 0);
 		LWLockRelease(lfc_lock);
 
 		buf_offset += blocks_in_chunk;
@@ -2144,6 +2354,7 @@ lfc_prefetch(NRelFileInfo rinfo, ForkNumber forknum, BlockNumber blkno,
 	FileCacheEntry *entry;
 	ssize_t		rc;
 	bool		found;
+	bool		stored = false;
 	uint32		hash;
 	uint64		generation;
 	uint32		entry_offset;
@@ -2155,6 +2366,8 @@ lfc_prefetch(NRelFileInfo rinfo, ForkNumber forknum, BlockNumber blkno,
 	int		chunk_offs = BLOCK_TO_CHUNK_OFF(blkno);
 
 	if (lfc_maybe_disabled())	/* fast exit if file cache is disabled */
+		return false;
+	if (!lfc_prepare_access())
 		return false;
 
 	CopyNRelFileInfoToBufTag(tag, rinfo);
@@ -2224,12 +2437,15 @@ lfc_prefetch(NRelFileInfo rinfo, ForkNumber forknum, BlockNumber blkno,
 
 	generation = lfc_ctl->generation;
 	entry_offset = entry->offset;
+	lfc_begin_access();
 
 	SET_STATE(entry, chunk_offs, PENDING);
 
+	lfc_begin_io();
 	LWLockRelease(lfc_lock);
 
 	pgstat_report_wait_start(WAIT_EVENT_NEON_LFC_WRITE);
+	NEON_INJECTION_POINT("neon-lfc-before-prefetch-io");
 	INSTR_TIME_SET_CURRENT(io_start);
 	rc = pwrite(lfc_desc, buffer, BLCKSZ,
 				((off_t) entry_offset * lfc_blocks_per_chunk + chunk_offs) * BLCKSZ);
@@ -2239,12 +2455,15 @@ lfc_prefetch(NRelFileInfo rinfo, ForkNumber forknum, BlockNumber blkno,
 	if (rc != BLCKSZ)
 	{
 		lfc_disable("write");
+		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+		lfc_end_access(true);
+		LWLockRelease(lfc_lock);
 	}
 	else
 	{
 		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 
-		if (lfc_ctl->generation == generation)
+		if (lfc_ctl->generation == generation && LFC_ENABLED())
 		{
 			uint64	time_spent_us;
 			CriticalAssert(LFC_ENABLED());
@@ -2272,14 +2491,13 @@ lfc_prefetch(NRelFileInfo rinfo, ForkNumber forknum, BlockNumber blkno,
 				lfc_ctl->used_pages += 1;
 				SET_STATE(entry, chunk_offs, AVAILABLE);
 			}
+			stored = true;
 		}
-		else
-		{
-			lfc_close_file();
-		}
+		lfc_end_access(true);
 		LWLockRelease(lfc_lock);
 	}
-	return true;
+	/* 只有原代次实际发布页面才允许调用方标记 PRFSF_LFC。 */
+	return stored;
 }
 
 /*
@@ -2300,6 +2518,8 @@ lfc_writev(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 	int			buf_offset = 0;
 
 	if (lfc_maybe_disabled())	/* fast exit if file cache is disabled */
+		return;
+	if (!lfc_prepare_access())
 		return;
 
 	CopyNRelFileInfoToBufTag(tag, rinfo);
@@ -2380,12 +2600,13 @@ lfc_writev(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 		}
 
 		entry_offset = entry->offset;
+		lfc_begin_access();
 
 		for (int i = 0; i < blocks_in_chunk; i++)
 		{
 			FileCacheBlockState state = UNAVAILABLE;
 			bool sleeping = false;
-			while (lfc_ctl->generation == generation)
+			while (lfc_ctl->generation == generation && LFC_ENABLED())
 			{
 				state = GET_STATE(entry, chunk_offs + i);
 				if (state == PENDING) {
@@ -2410,25 +2631,41 @@ lfc_writev(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 				ConditionVariableCancelSleep();
 			}
 		}
+		if (lfc_ctl->generation != generation || !LFC_ENABLED())
+		{
+			lfc_end_access(false);
+			break;
+		}
+		lfc_begin_io();
 		LWLockRelease(lfc_lock);
 
 		pgstat_report_wait_start(WAIT_EVENT_NEON_LFC_WRITE);
+		NEON_INJECTION_POINT("neon-lfc-before-write-io");
 		INSTR_TIME_SET_CURRENT(io_start);
 		rc = pwritev(lfc_desc, iov, blocks_in_chunk,
 					 ((off_t) entry_offset * lfc_blocks_per_chunk + chunk_offs) * BLCKSZ);
+		{
+			int saved_errno = errno;
+
+			NEON_INJECTION_POINT("neon-lfc-after-write-io");
+			errno = saved_errno;
+		}
 		INSTR_TIME_SET_CURRENT(io_end);
 		pgstat_report_wait_end();
 
 		if (rc != BLCKSZ * blocks_in_chunk)
 		{
 			lfc_disable("write");
+			LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+			lfc_end_access(true);
+			LWLockRelease(lfc_lock);
 			return;
 		}
 		else
 		{
 			LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 
-			if (lfc_ctl->generation == generation)
+			if (lfc_ctl->generation == generation && LFC_ENABLED())
 			{
 				uint64	time_spent_us;
 				CriticalAssert(LFC_ENABLED());
@@ -2464,9 +2701,10 @@ lfc_writev(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 			else
 			{
 				/* stop iteration if LFC was disabled */
-				lfc_close_file();
+				lfc_end_access(true);
 				break;
 			}
+			lfc_end_access(true);
 		}
 		blkno += blocks_in_chunk;
 		buf_offset += blocks_in_chunk;
@@ -2507,10 +2745,12 @@ neon_lfc_reclaim_state(PG_FUNCTION_ARGS)
 	LfcFileObservation path = {0};
 	uint64 generation = 0, sequence = 0, limit_bytes = 0;
 	LfcDescriptorTracker descriptors = {0};
+	LfcAccessTracker accesses = {0};
 	const char *drain_status = "unknown";
+	const char *access_status = "unknown";
 	uint32 used = 0, pinned = 0;
 	bool exhausted = false, prewarm = false, stable = false;
-	static const char *const triggers[] = {"none", "limit_change", "read_failure", "write_failure", "open_failure"};
+	static const char *const triggers[] = {"none", "limit_change", "read_failure", "write_failure", "open_failure", "aborted_access"};
 	static const char *const statuses[] = {"not_attempted", "succeeded", "failed"};
 
 	if (lfc_ctl != NULL)
@@ -2534,6 +2774,8 @@ neon_lfc_reclaim_state(PG_FUNCTION_ARGS)
 		stable = generation == lfc_ctl->generation && sequence == lfc_ctl->reclaim_sequence &&
 			!lfc_ctl->reclaim_exhausted;
 		descriptors = lfc_ctl->descriptors;
+		accesses = lfc_ctl->accesses;
+		prewarm = lfc_ctl->prewarm_active;
 		LWLockRelease(lfc_lock);
 
 		if (stable && !descriptors.uncertain)
@@ -2548,6 +2790,13 @@ neon_lfc_reclaim_state(PG_FUNCTION_ARGS)
 				drain_status = limit_bytes != 0 ? "unknown" :
 					lfc_descriptors_drained(&descriptors, true) ? "drained" : "pending";
 			}
+		}
+		if (stable && !accesses.uncertain && !descriptors.uncertain)
+		{
+			access_status = "not_requested";
+			if (strcmp(drain_status, "pending") == 0 || strcmp(drain_status, "drained") == 0)
+				access_status = lfc_accesses_drained(&accesses, limit_bytes == 0) &&
+					strcmp(drain_status, "drained") == 0 && !prewarm ? "drained" : "pending";
 		}
 	}
 
@@ -2581,6 +2830,15 @@ neon_lfc_reclaim_state(PG_FUNCTION_ARGS)
 		"\"status\":\"%s\",\"release_authorized\":false}",
 		descriptors.references, stable && !descriptors.uncertain ? "true" : "false",
 		sequence, generation, drain_status);
+	appendStringInfo(&result,
+		",\"synchronous_drain\":{\"version\":1,\"scope\":\"all_postmaster_lfc_accesses\","
+		"\"operations\":\"" UINT64_FORMAT "\",\"io_scopes\":\"" UINT64_FORMAT "\","
+		"\"tracking_complete\":%s,\"reclaim_sequence\":\"" UINT64_FORMAT "\","
+		"\"generation\":\"" UINT64_FORMAT "\",\"status\":\"%s\","
+		"\"kernel_writeback_proven\":false,\"release_authorized\":false}",
+		accesses.operations, accesses.io_scopes,
+		stable && !accesses.uncertain && !descriptors.uncertain ? "true" : "false",
+		sequence, generation, access_status);
 	appendStringInfoString(&result, ",\"current_path\":");
 	lfc_append_file_observation(&result, &path);
 	appendStringInfoString(&result, ",\"last_reclaim\":");

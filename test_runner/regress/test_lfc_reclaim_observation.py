@@ -42,6 +42,13 @@ def test_lfc_reclaim_observation(neon_simple_env: NeonEnv):
                 assert drain["reclaim_sequence"] == value["reclaim_sequence"]
                 assert drain["generation"] == value["generation"]
                 assert drain["release_authorized"] is False
+                access = value["synchronous_drain"]
+                assert access["scope"] == "all_postmaster_lfc_accesses"
+                assert int(access["operations"]) >= int(access["io_scopes"]) >= 0
+                assert access["generation"] == value["generation"]
+                assert access["reclaim_sequence"] == value["reclaim_sequence"]
+                assert access["kernel_writeback_proven"] is False
+                assert access["release_authorized"] is False
                 return value
 
             before = state()
@@ -81,6 +88,10 @@ def test_lfc_reclaim_observation(neon_simple_env: NeonEnv):
                 assert value["descriptor_drain"]["tracking_complete"]
                 assert value["descriptor_drain"]["references"] == "0"
                 assert value["descriptor_drain"]["status"] == "drained"
+                assert value["synchronous_drain"]["tracking_complete"]
+                assert value["synchronous_drain"]["operations"] == "0"
+                assert value["synchronous_drain"]["io_scopes"] == "0"
+                assert value["synchronous_drain"]["status"] == "drained"
 
             wait_until(descriptors_closed)
             cur.execute(query)
