@@ -5,6 +5,8 @@ import json
 import math
 from pathlib import Path
 
+import slo_measurements
+
 
 LIMITS = {
     "sql_success_ratio_min": "sql_success_ratio",
@@ -18,6 +20,7 @@ REQUIRED_ASSERTIONS = frozenset({
     "no_data_mismatch", "actual_normal_lowered", "no_duplicate_release", "no_unexpected_restart",
 })
 SCOPE_KEYS = frozenset({"release", "profile", "workload"})
+MAX_DOCUMENT_BYTES = 2 * 1024 * 1024
 
 
 def _object(pairs):
@@ -30,7 +33,11 @@ def _object(pairs):
 
 
 def _json(raw):
-    return json.loads(raw, object_pairs_hook=_object)
+    if len(raw) > MAX_DOCUMENT_BYTES:
+        raise ValueError("SLO JSON document exceeds the bounded input size")
+    def nonfinite(value):
+        raise ValueError(f"Non-finite JSON value {value}")
+    return json.loads(raw, object_pairs_hook=_object, parse_constant=nonfinite)
 
 
 def _metric(value, metric):
@@ -85,7 +92,9 @@ def evaluate(policy, evidence, version, distribution_sha256):
             raise ValueError(f"SLO threshold failed for {name}")
         summary[name] = {"measured": observation, "threshold": limit, "samples": count}
 
+    measurements = slo_measurements.summarize(policy, evidence)
     return {"scope": scope, "distribution_manifest_sha256": distribution_sha256,
+            "measurements": measurements,
             "slo_passed": True, "hard_assertions": assertions, "metrics": summary}
 
 
