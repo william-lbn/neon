@@ -36,6 +36,12 @@ def test_lfc_reclaim_observation(neon_simple_env: NeonEnv):
                 assert value["old_references"] == "unknown"
                 assert value["release_proven"] is False
                 assert value["metadata_scope"] == "point_in_time_not_io_barrier"
+                drain = value["descriptor_drain"]
+                assert drain["scope"] == "all_postmaster_lfc_descriptors"
+                assert int(drain["references"]) >= 0
+                assert drain["reclaim_sequence"] == value["reclaim_sequence"]
+                assert drain["generation"] == value["generation"]
+                assert drain["release_authorized"] is False
                 return value
 
             before = state()
@@ -69,6 +75,14 @@ def test_lfc_reclaim_observation(neon_simple_env: NeonEnv):
             assert disabled["last_reclaim"]["recreate_status"] == "succeeded"
             assert disabled["current_path"]["available"]
             assert disabled["current_path"]["allocated_bytes"] == "0"
+
+            def descriptors_closed():
+                value = state()
+                assert value["descriptor_drain"]["tracking_complete"]
+                assert value["descriptor_drain"]["references"] == "0"
+                assert value["descriptor_drain"]["status"] == "drained"
+
+            wait_until(descriptors_closed)
             cur.execute(query)
             assert cur.fetchone() == (50000, 12800000)
             restored = change(32)
@@ -97,3 +111,5 @@ def test_lfc_reclaim_observation(neon_simple_env: NeonEnv):
         assert value["last_reclaim"] is None
         assert value["current_path"]["available"] is False
         assert value["release_proven"] is False
+        assert value["descriptor_drain"]["tracking_complete"] is False
+        assert value["descriptor_drain"]["status"] == "unknown"

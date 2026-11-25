@@ -58,6 +58,7 @@
 #include "hll.h"
 #include "bitmap.h"
 #include "file_cache.h"
+#include "lfc_descriptor_tracker.h"
 #include "lfc_prewarm_rate.h"
 #include "neon.h"
 #include "neon_lwlsncache.h"
@@ -235,6 +236,7 @@ typedef struct FileCacheControl
 	uint64		reclaim_sequence;
 	bool		reclaim_exhausted;
 	LfcReclaimObservation reclaim;
+	LfcDescriptorTracker descriptors;
 	dlist_head	lru;			/* double linked list for LRU replacement
 								 * algorithm */
 	dlist_head  holes;          /* double linked list of punched holes */
@@ -285,6 +287,7 @@ typedef struct FileCacheControl
 
 static HTAB *lfc_hash;
 static int	lfc_desc = -1;
+static bool lfc_exit_registered;
 static LWLockId lfc_lock;
 static int	lfc_max_size;
 static int	lfc_size_limit;
@@ -388,9 +391,24 @@ lfc_close_file(void)
 {
 	if (lfc_desc >= 0)
 	{
-		close(lfc_desc);
+		bool held = LWLockHeldByMe(lfc_lock);
+		bool closed;
+
+		if (!held)
+			LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+		closed = close(lfc_desc) == 0;
+		/* close 返回未知时不能重试可能已复用的 fd，也不能减掉原责任。 */
+		lfc_descriptor_closed(&lfc_ctl->descriptors, closed);
 		lfc_desc = -1;
+		if (!held)
+			LWLockRelease(lfc_lock);
 	}
+}
+
+static void
+lfc_close_on_exit(int code, Datum arg)
+{
+	lfc_close_file();
 }
 
 /*
@@ -462,14 +480,19 @@ lfc_switch_off(void)
 static void
 lfc_disable(char const *op)
 {
+	bool held = LWLockHeldByMe(lfc_lock);
+
 	elog(WARNING, "LFC: failed to %s local file cache at %s: %m, disabling local file cache", op, lfc_path);
 
-	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	/* open 失败的调用方已持原排他锁，不能再次申请同一把锁。 */
+	if (!held)
+		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 	if (LFC_ENABLED())
 		lfc_reclaim_begin(strcmp(op, "read") == 0 ? LFC_RECLAIM_READ :
 						  strcmp(op, "write") == 0 ? LFC_RECLAIM_WRITE : LFC_RECLAIM_OPEN, 0);
 	lfc_switch_off();
-	LWLockRelease(lfc_lock);
+	if (!held)
+		LWLockRelease(lfc_lock);
 }
 
 /*
@@ -488,6 +511,8 @@ lfc_maybe_disabled(void)
 static bool
 lfc_ensure_opened(void)
 {
+	Assert(LWLockHeldByMeInMode(lfc_lock, LW_EXCLUSIVE));
+
 	if (lfc_generation != lfc_ctl->generation)
 	{
 		lfc_close_file();
@@ -496,6 +521,13 @@ lfc_ensure_opened(void)
 	/* Open cache file if not done yet */
 	if (lfc_desc < 0)
 	{
+		/* 在打开前注册，避免注册失败后留下未计数的描述符。正常退出先关闭
+		 * 再减原计数；异常退出未执行回调时保留计数，不猜测进程已释放。 */
+		if (!lfc_exit_registered)
+		{
+			before_shmem_exit(lfc_close_on_exit, 0);
+			lfc_exit_registered = true;
+		}
 		lfc_desc = BasicOpenFile(lfc_path, O_RDWR);
 
 		if (lfc_desc < 0)
@@ -503,6 +535,7 @@ lfc_ensure_opened(void)
 			lfc_disable("open");
 			return false;
 		}
+		lfc_descriptor_opened(&lfc_ctl->descriptors);
 	}
 	return true;
 }
@@ -915,8 +948,16 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 	BackgroundWorkerHandle* bgw_handle[MAX_PREWARM_WORKERS];
 
 
-	if (!lfc_ensure_opened())
+	/* ensure_opened 与描述符计数都受原锁保护；关闭的缓存不能被预热重开。 */
+	if (lfc_ctl == NULL)
 		return;
+	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	if (!LFC_ENABLED() || !lfc_ensure_opened())
+	{
+		LWLockRelease(lfc_lock);
+		return;
+	}
+	LWLockRelease(lfc_lock);
 
 	if (prewarm_batch == 0 || lfc_prewarm_limit == 0 || n_workers == 0)
 	{
@@ -2170,6 +2211,8 @@ neon_lfc_reclaim_state(PG_FUNCTION_ARGS)
 	LfcFileObservation descriptor = {0};
 	LfcFileObservation path = {0};
 	uint64 generation = 0, sequence = 0, limit_bytes = 0;
+	LfcDescriptorTracker descriptors = {0};
+	const char *drain_status = "unknown";
 	uint32 used = 0, pinned = 0;
 	bool exhausted = false, prewarm = false, stable = false;
 	static const char *const triggers[] = {"none", "limit_change", "read_failure", "write_failure", "open_failure"};
@@ -2195,12 +2238,28 @@ neon_lfc_reclaim_state(PG_FUNCTION_ARGS)
 		LWLockAcquire(lfc_lock, LW_SHARED);
 		stable = generation == lfc_ctl->generation && sequence == lfc_ctl->reclaim_sequence &&
 			!lfc_ctl->reclaim_exhausted;
+		descriptors = lfc_ctl->descriptors;
 		LWLockRelease(lfc_lock);
+
+		if (stable && !descriptors.uncertain)
+		{
+			drain_status = "not_requested";
+			if (event.available && event.target_bytes == 0 &&
+				event.generation_after > event.generation_before && event.unlink_status == 1 &&
+				event.original_file.available && event.original_file_generation == event.generation_before)
+			{
+				/* 重新启用或新回收覆盖后，不能套用旧的已关闭结果。所有旧
+				 * 代次均包含在计数内；新路径的零 blocks 不能替代此检查。 */
+				drain_status = limit_bytes != 0 ? "unknown" :
+					lfc_descriptors_drained(&descriptors, true) ? "drained" : "pending";
+			}
+		}
 	}
 
 	/*
 	 * 原读写 syscall 在锁外；即使序列未变，blocks 也只是该时点的内核值。
-	 * 未建立完整旧代次 backend 引用见证之前，任何分支都不签 release_proven。
+	 * 描述符计数补足旧进程 fd 的可见性，但不证明内核异步回写、normal 或
+	 * Host 释放。旧版顶层合同仍保留 unknown/false；新字段也不能授予降限。
 	 */
 	initStringInfo(&result);
 	appendStringInfo(&result,
@@ -2220,6 +2279,13 @@ neon_lfc_reclaim_state(PG_FUNCTION_ARGS)
 		prewarm ? "true" : "false", stable ? "true" : "false", lfc_generation,
 		descriptor.available && lfc_generation == generation ? "true" : "false");
 	lfc_append_file_observation(&result, &descriptor);
+	appendStringInfo(&result,
+		",\"descriptor_drain\":{\"version\":1,\"scope\":\"all_postmaster_lfc_descriptors\","
+		"\"references\":\"" UINT64_FORMAT "\",\"tracking_complete\":%s,"
+		"\"reclaim_sequence\":\"" UINT64_FORMAT "\",\"generation\":\"" UINT64_FORMAT "\","
+		"\"status\":\"%s\",\"release_authorized\":false}",
+		descriptors.references, stable && !descriptors.uncertain ? "true" : "false",
+		sequence, generation, drain_status);
 	appendStringInfoString(&result, ",\"current_path\":");
 	lfc_append_file_observation(&result, &path);
 	appendStringInfoString(&result, ",\"last_reclaim\":");
