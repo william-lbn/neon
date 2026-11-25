@@ -8,14 +8,15 @@ import signal
 import subprocess
 import sys
 import time
+from lfc_task_component import run_task_checks, task_receipt, quote
 
 
 class Session:
-    def __init__(self, psql, socket, port):
+    def __init__(self, psql, socket, port, database='postgres', user='dsga_unit'):
         self.sequence = 0
         self.process = subprocess.Popen(
             [str(psql), '-X', '-A', '-t', '-q', '-v', 'ON_ERROR_STOP=1',
-             '-h', str(socket), '-p', str(port), '-U', 'dsga_unit', '-d', 'postgres'],
+             '-h', str(socket), '-p', str(port), '-U', user, '-d', database],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def query(self, sql):
@@ -113,6 +114,8 @@ def run(root, native, major):
                                           ('lfc_test_network_requests', '', 'integer'),
                                           ('lfc_test_network_worker', '', 'integer'),
                                           ('lfc_test_error_stage', 'integer', 'void'),
+                                          ('lfc_test_task_auth', '', 'boolean'),
+                                          ('lfc_test_manifest', '', 'bytea'),
                                           ('lfc_test_prewarm', 'integer', 'void')]:
             controller.query(f"CREATE FUNCTION {name}({arguments}) RETURNS {returns} "
                              f"AS '{module}','{name}' LANGUAGE C STRICT")
@@ -126,6 +129,7 @@ def run(root, native, major):
                          "EXCEPTION WHEN query_canceled THEN RETURN SQLSTATE; WHEN OTHERS THEN "
                          "RAISE WARNING '%:%',SQLSTATE,SQLERRM; RETURN SQLSTATE; END $$")
         controller.query("SET statement_timeout='5s'")
+        assert controller.query('SELECT lfc_test_task_auth()') == ['t']
         writer = Session(pg/'bin/psql', socket, port)
         reader = Session(pg/'bin/psql', socket, port)
         sessions.extend([writer, reader])
@@ -168,6 +172,7 @@ def run(root, native, major):
         # 稀疏位图跨过空的本 worker chunk 和其他 worker 的非空 chunk。
         assert writer.query('SELECT lfc_test_fill(8)') == ['t']
         assert writer.query('SELECT lfc_test_fill(13)') == ['t']
+        task_checks = run_task_checks(controller, writer, Session, pg, socket, port, source, module)
         for count in [1, 2]:
             controller.query('SELECT lfc_test_network_mode(1)')
             outcome = controller.query(f'SELECT prewarm_result({count})')
@@ -288,7 +293,8 @@ def run(root, native, major):
         # 无法确认 worker 退出时保持原任务。停止的 PID 必须仍属于本夹具
         # 的原 postmaster/二进制，finally 恢复它，绝不遗留 SIGSTOP 进程。
         controller.query('SELECT lfc_test_network_mode(2)')
-        owner.send('SELECT prewarm_result(1)')
+        retained_ticket = owner.query('SELECT neon.begin_prewarm_task()')[0]
+        owner.send(f'SELECT task_run_result({quote(retained_ticket)},1)')
         deadline = time.monotonic() + 5
         while controller.query('SELECT lfc_test_network_requests()') == ['0']:
             assert time.monotonic() < deadline
@@ -301,10 +307,15 @@ def run(root, native, major):
         try:
             os.kill(worker_pid, signal.SIGSTOP)
             assert controller.query(f'SELECT pg_cancel_backend({owner_pid})') == ['t']
-            assert owner.result() == ['57014']
+            assert json.loads(owner.result()[0]) == {'sqlstate':'57014'}
             assert controller.state()['prewarm_active'] is True
             assert controller.query('SELECT active_workers FROM lfc_info()') == ['1']
             assert controller.query('SELECT prewarm_result(1)') == ['XX000']
+            retained = task_receipt(controller, retained_ticket)
+            assert retained['state'] == 'retained' and retained['quiescent'] is False
+            assert retained['counters']['active_workers'] == 1
+            assert task_receipt(controller, retained_ticket, abandon=True) == retained
+            assert controller.query("SELECT task_error('SELECT neon.begin_prewarm_task()')") == ['55000']
         finally:
             os.kill(worker_pid, signal.SIGCONT)
         boot = controller.query('SELECT pg_postmaster_start_time()')
@@ -321,10 +332,13 @@ def run(root, native, major):
         controller = Session(pg/'bin/psql', socket, port)
         sessions.append(controller)
         assert controller.query('SELECT pg_postmaster_start_time()') != boot
+        assert controller.query('SELECT task_error(' + quote('SELECT neon.get_prewarm_task(' +
+                                quote(retained_ticket) + ')') + ')') == ['55000']
         controller.query('SELECT lfc_test_network_mode(1)')
         assert controller.query('SELECT prewarm_result(2)') == ['00000']
         assert controller.state()['prewarm_active'] is False
         result = {'major':major, 'status':'PASS', 'checks':[
+            'PG core HMAC golden vector, actor/boot key binding and malformed tickets',
             'real cross-backend write/read', 'nonzero shrink', 'old inode retained after unlink',
             'no false drain from new empty file', 'explicit close', 'PG exit callback',
             'disabled prewarm stays closed', 'reenable and exact bytes', 'open failure no lock recursion',
@@ -335,7 +349,9 @@ def run(root, native, major):
             'successor task after cancellation', 'FATAL owner cleanup',
             'ERROR before/after DSM allocation and task publication', 'ERROR after original registration',
             'no retained parent DSM VMA after recoverable ERROR',
-            'unknown worker exit retains original task', 'retained task resets only with new boot'],
+            'unknown worker exit retains original task', 'retained task resets only with new boot',
+            'retained original ticket cannot be abandoned or superseded',
+            'old boot ticket rejected by actual SQL entry'] + task_checks,
             'scope':'native PG component; no Pageserver, Guest, normal or Host qualification'}
         (root/f'evidence/{native.name}-pg{major}.json').write_text(json.dumps(result, indent=2)+'\n')
         print(json.dumps(result), flush=True)

@@ -60,6 +60,8 @@
 #include "file_cache.h"
 #include "lfc_descriptor_tracker.h"
 #include "lfc_prewarm_rate.h"
+#include "lfc_prewarm_task.h"
+#include "lfc_prewarm_task_auth.h"
 #include "neon.h"
 #include "neon_lwlsncache.h"
 #include "neon_perf_counters.h"
@@ -282,6 +284,9 @@ typedef struct FileCacheControl
 	bool   prewarm_active;
 	bool   prewarm_canceled;
 	dsm_handle prewarm_lfc_state_handle;
+	LfcPrewarmIdentity prewarm_identity;
+	uint8 prewarm_task_key[LFC_TASK_KEY_BYTES];
+	bool prewarm_task_key_available;
 } FileCacheControl;
 
 #define FILE_CACHE_STATE_MAGIC 0xfcfcfcfc
@@ -385,6 +390,7 @@ lfc_reclaim_begin(LfcReclaimTrigger trigger, uint64 target_bytes)
 }
 
 PGDLLEXPORT void lfc_prewarm_main(Datum main_arg);
+static void lfc_prewarm_abandon_owned_reservation(void);
 
 /*
  * Close LFC file if opened.
@@ -412,7 +418,18 @@ lfc_close_file(void)
 static void
 lfc_close_on_exit(int code, Datum arg)
 {
+	lfc_prewarm_abandon_owned_reservation();
 	lfc_close_file();
+}
+
+static void
+lfc_register_exit_cleanup(void)
+{
+	if (!lfc_exit_registered)
+	{
+		before_shmem_exit(lfc_close_on_exit, 0);
+		lfc_exit_registered = true;
+	}
 }
 
 /*
@@ -527,11 +544,7 @@ lfc_ensure_opened(void)
 	{
 		/* 在打开前注册，避免注册失败后留下未计数的描述符。正常退出先关闭
 		 * 再减原计数；异常退出未执行回调时保留计数，不猜测进程已释放。 */
-		if (!lfc_exit_registered)
-		{
-			before_shmem_exit(lfc_close_on_exit, 0);
-			lfc_exit_registered = true;
-		}
+		lfc_register_exit_cleanup();
 		lfc_desc = BasicOpenFile(lfc_path, O_RDWR);
 
 		if (lfc_desc < 0)
@@ -572,6 +585,9 @@ LfcShmemInit(void)
 								 &info,
 								 HASH_ELEM | HASH_BLOBS);
 		memset(lfc_ctl, 0, sizeof(FileCacheControl));
+		/* 身份秘密只生于本次 PG shared-memory boot；失败关闭新协议，旧缓存仍可用。 */
+		lfc_ctl->prewarm_task_key_available =
+			pg_strong_random(lfc_ctl->prewarm_task_key, sizeof(lfc_ctl->prewarm_task_key));
 		dlist_init(&lfc_ctl->lru);
 		dlist_init(&lfc_ctl->holes);
 
@@ -938,7 +954,154 @@ typedef struct LfcPrewarmTask
 	uint32 registered;
 	bool published;
 	bool registration_unknown;
+	uint64 task_sequence;
+	bool identity_started;
+	bool dsm_creation_unknown;
 } LfcPrewarmTask;
+
+typedef struct LfcPrewarmReceipt
+{
+	uint64 sequence;
+	LfcPrewarmTaskObservation observation;
+	uint32 total_pages;
+	uint32 prewarmed_pages;
+	uint32 skipped_pages;
+	uint32 active_workers;
+} LfcPrewarmReceipt;
+
+static uint64
+lfc_prewarm_now_us(void)
+{
+	instr_time now;
+
+	INSTR_TIME_SET_CURRENT(now);
+	return (uint64) INSTR_TIME_GET_MICROSEC(now);
+}
+
+static LfcPrewarmActor
+lfc_prewarm_actor(void)
+{
+	LfcPrewarmActor actor = {MyProcPid, GetUserId(), MyDatabaseId};
+
+	return actor;
+}
+
+static bool
+lfc_prewarm_may_start_locked(uint64 reservation)
+{
+	LfcPrewarmIdentity *identity = &lfc_ctl->prewarm_identity;
+	LfcPrewarmActor actor = lfc_prewarm_actor();
+	bool was_reserved = identity->phase == LFC_TASK_RESERVED;
+
+	lfc_task_expire(identity, lfc_prewarm_now_us());
+	if (was_reserved && identity->phase == LFC_TASK_STOPPED && !identity->poisoned)
+		lfc_ctl->prewarm_active = false;
+	if (reservation == 0)
+		return !lfc_ctl->prewarm_active && !lfc_task_active(identity);
+	return !identity->poisoned && lfc_task_shape_valid(identity) &&
+		identity->sequence == reservation && identity->phase == LFC_TASK_RESERVED &&
+		identity->owner.backend == actor.backend && identity->owner.user == actor.user &&
+		identity->owner.database == actor.database;
+}
+
+static void
+lfc_prewarm_activate_locked(LfcPrewarmTask *task, uint64 reservation)
+{
+	LfcPrewarmIdentity *identity = &lfc_ctl->prewarm_identity;
+	LfcPrewarmActor actor = lfc_prewarm_actor();
+	uint64 now = lfc_prewarm_now_us();
+
+	if (reservation == 0)
+	{
+		LfcPrewarmReserveResult status = lfc_task_reserve(identity, actor, now, 5000000);
+
+		if (status != LFC_TASK_ACCEPTED)
+			elog(ERROR, "LFC: original prewarm identity could not be reserved");
+		reservation = identity->sequence;
+	}
+	if (!lfc_task_claim(identity, reservation, actor, now))
+		elog(ERROR, "LFC: original prewarm reservation changed or expired");
+	task->task_sequence = reservation;
+	task->identity_started = true;
+	lfc_ctl->prewarm_active = true;
+	lfc_ctl->prewarm_canceled = false;
+}
+
+/* 调用者持原锁，计数只来自相同原序号；旧票据只读退出事实，不借新统计。 */
+static void
+lfc_prewarm_capture_locked(uint64 sequence, LfcPrewarmReceipt *receipt)
+{
+	uint64 loaded = 0, skipped = 0;
+
+	memset(receipt, 0, sizeof(*receipt));
+	receipt->sequence = sequence;
+	receipt->observation = lfc_task_observe(&lfc_ctl->prewarm_identity, sequence);
+	if (!receipt->observation.counters_available)
+		return;
+	if (lfc_ctl->n_prewarm_workers > MAX_PREWARM_WORKERS ||
+		lfc_ctl->total_prewarm_pages > UINT32_MAX)
+	{
+		receipt->observation.known = false;
+		return;
+	}
+	receipt->total_pages = lfc_ctl->total_prewarm_pages;
+	for (size_t i = 0; i < lfc_ctl->n_prewarm_workers; i++)
+	{
+		PrewarmWorkerState *worker = &lfc_ctl->prewarm_workers[i];
+
+		loaded += worker->prewarmed_pages;
+		skipped += worker->skipped_pages;
+		receipt->active_workers += worker->completed == 0;
+	}
+	if (loaded + skipped > receipt->total_pages ||
+		(receipt->observation.quiescent && receipt->active_workers != 0))
+	{
+		receipt->observation.known = false;
+		return;
+	}
+	receipt->prewarmed_pages = (uint32) loaded;
+	receipt->skipped_pages = (uint32) skipped;
+	if (!receipt->observation.quiescent && receipt->active_workers == 0)
+		receipt->active_workers = 1;
+}
+
+/* Backend 退出只撤它尚未开始资源工作的预约。真实资源/Worker 留给原管理器。 */
+static void
+lfc_prewarm_abandon_owned_reservation(void)
+{
+	bool held;
+	LfcPrewarmIdentity *identity;
+
+	if (lfc_ctl == NULL)
+		return;
+	held = LWLockHeldByMe(lfc_lock);
+	if (!held)
+		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	identity = &lfc_ctl->prewarm_identity;
+	if (!identity->poisoned && identity->owner.backend == MyProcPid &&
+		(identity->phase == LFC_TASK_RESERVED || identity->phase == LFC_TASK_PREPARING) &&
+		!identity->resources_started)
+	{
+		(void) lfc_task_finish(identity, identity->sequence, true, true);
+		lfc_ctl->prewarm_active = lfc_task_active(identity);
+	}
+	if (!held)
+		LWLockRelease(lfc_lock);
+}
+
+/* 生产调用在清理原句柄后提供证明；错身份会保留 unknown，不能开放后继。 */
+static void
+lfc_prewarm_finish_identity_locked(LfcPrewarmTask *task, bool workers_stopped,
+								  bool attachments_released)
+{
+	if (!task->identity_started)
+		return;
+	(void) lfc_task_finish(&lfc_ctl->prewarm_identity, task->task_sequence,
+						  workers_stopped, attachments_released);
+	lfc_ctl->prewarm_active = lfc_task_active(&lfc_ctl->prewarm_identity);
+	if (!lfc_ctl->prewarm_active)
+		task->identity_started = false;
+}
 
 /*
  * 只清理本次发布的任务。取消等待最多五秒；停机未知、核心注册已发布但
@@ -954,13 +1117,17 @@ lfc_prewarm_error_cleanup(int code, Datum arg)
 
 	if (!task->published)
 	{
+		bool held = LWLockHeldByMe(lfc_lock);
+
 		if (task->segment != NULL)
 		{
 			dsm_detach(task->segment);
 			task->segment = NULL;
 		}
-		if (LWLockHeldByMe(lfc_lock))
-			LWLockRelease(lfc_lock);
+		if (!held)
+			LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+		lfc_prewarm_finish_identity_locked(task, true, !task->dsm_creation_unknown);
+		LWLockRelease(lfc_lock);
 		return;
 	}
 	if (LWLockHeldByMe(lfc_lock))
@@ -1004,9 +1171,17 @@ lfc_prewarm_error_cleanup(int code, Datum arg)
 		for (uint32 i = 0; i < lfc_ctl->n_prewarm_workers; i++)
 			if (!lfc_ctl->prewarm_workers[i].completed)
 				lfc_ctl->prewarm_workers[i].completed = GetCurrentTimestamp();
-		lfc_ctl->prewarm_active = false;
+		lfc_prewarm_finish_identity_locked(task, true, true);
+		if (!task->identity_started)
+			lfc_ctl->prewarm_active = false;
 		LWLockRelease(lfc_lock);
 		task->published = false;
+	}
+	else
+	{
+		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+		lfc_prewarm_finish_identity_locked(task, false, false);
+		LWLockRelease(lfc_lock);
 	}
 	RESUME_INTERRUPTS();
 	/* 未确认退出时，原 ResourceOwner/退出路径负责剩余 attachment。 */
@@ -1016,8 +1191,9 @@ lfc_prewarm_error_cleanup(int code, Datum arg)
  * Prewarm LFC cache to the specified state. It uses lfc_prefetch function to load prewarmed page without hoilding shared buffer lock
  * and avoid race conditions with other backends.
  */
-void
-lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
+static void
+lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
+				LfcPrewarmReceipt *receipt)
 {
 	size_t fcs_chunk_size_log;
 	size_t n_entries;
@@ -1038,7 +1214,7 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 	if (lfc_ctl == NULL)
 		return;
 	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
-	if (lfc_ctl->prewarm_active)
+	if (!lfc_prewarm_may_start_locked(reservation))
 	{
 		LWLockRelease(lfc_lock);
 		elog(ERROR, "LFC: skip prewarm because another prewarm is still active");
@@ -1105,7 +1281,7 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 	task = palloc0(sizeof(*task));
 	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 
-	if (lfc_ctl->prewarm_active)
+	if (!lfc_prewarm_may_start_locked(reservation))
 	{
 		LWLockRelease(lfc_lock);
 		elog(ERROR, "LFC: skip prewarm because another prewarm is still active");
@@ -1122,6 +1298,7 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 
 	PG_ENSURE_ERROR_CLEANUP(lfc_prewarm_error_cleanup, PointerGetDatum(task));
 	{
+		lfc_prewarm_activate_locked(task, reservation);
 		/*
 		 * 目标只消费已验证的前缀，因此DSM也只承担该前缀的实际成本。来源
 		 * chunk粒度可能与当前配置不同，不能用依赖lfc_blocks_per_chunk的
@@ -1130,8 +1307,12 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 		selected_size = sizeof(FileCacheState) + n_entries * sizeof(BufferTag)
 			+ (selected_blocks + 7) / 8;
 		NEON_INJECTION_POINT("neon-lfc-prewarm-before-dsm-create");
+		if (!lfc_task_start_resources(&lfc_ctl->prewarm_identity, task->task_sequence))
+			elog(ERROR, "LFC: original prewarm resource phase changed");
+		task->dsm_creation_unknown = true;
 		seg = dsm_create(selected_size, 0);
 		task->segment = seg;
+		task->dsm_creation_unknown = false;
 		selected = (FileCacheState *) dsm_segment_address(seg);
 		memcpy(selected, fcs, sizeof(FileCacheState) + n_entries * sizeof(BufferTag));
 		SET_VARSIZE(selected, selected_size);
@@ -1142,12 +1323,14 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 		if (selected_blocks % 8 != 0)
 			selected_bitmap[selected_blocks / 8] &= (1U << (selected_blocks % 8)) - 1;
 		NEON_INJECTION_POINT("neon-lfc-prewarm-after-dsm-create");
+		if (!lfc_task_run(&lfc_ctl->prewarm_identity, task->task_sequence))
+			elog(ERROR, "LFC: original prewarm execution identity changed");
 
 		/*
-		 * 分配及初始化成功后，才在原排他锁内一次发布handle与active。分配
-		 * ERROR时尚未改变共享预热状态，PG原事务清理会释放LWLock及本请求
-		 * ResourceOwner持有的DSM；后继请求无需重启或手工清除active。保持
-		 * 此处排他，避免多个后端在锁外为同一预热并发占用额外DSM预算。
+		 * 原身份已在可能分配前进入不可过期阶段。分配及初始化成功后，才
+		 * 在原锁内发布 DSM/worker 统计；分配结果未知时由清理路径保留原
+		 * 任务，不能靠 ResourceOwner 最终清理的假定开放后继。锁内分配也
+		 * 避免多个后端并发占用同一个预热任务的额外 DSM。
 		 */
 		lfc_ctl->n_prewarm_entries = n_entries;
 		lfc_ctl->n_prewarm_workers = n_workers;
@@ -1217,7 +1400,11 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 		task->segment = NULL;
 
 		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
-		lfc_ctl->prewarm_active = false;
+		lfc_prewarm_finish_identity_locked(task, true, true);
+		if (lfc_ctl->prewarm_active)
+			elog(ERROR, "LFC: original prewarm completion remains unconfirmed");
+		if (receipt != NULL)
+			lfc_prewarm_capture_locked(task->task_sequence, receipt);
 		task->published = false;
 		LWLockRelease(lfc_lock);
 	}
@@ -1225,6 +1412,12 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 	for (uint32 i = 0; i < task->registered; i++)
 		pfree(task->workers[i]);
 	pfree(task);
+}
+
+void
+lfc_prewarm(FileCacheState *fcs, uint32 n_workers)
+{
+	lfc_prewarm_run(fcs, n_workers, 0, NULL);
 }
 
 /* 请求许可短暂持原锁，网络和等待均在锁外；取消最长等待 50ms 后复核。
@@ -2454,7 +2647,7 @@ lfc_get_stats(size_t *num_entries)
 		+ (state_chunks * MAX_BLOCKS_PER_CHUNK + 7) / 8;
 	state_bytes = Min(state_bytes, (uint64) MaxAllocSize - VARHDRSZ);
 
-#define MAX_ENTRIES 11
+#define MAX_ENTRIES 12
 	entries = palloc(sizeof(LfcStatsEntry) * MAX_ENTRIES);
 
 	entries[n++] = (LfcStatsEntry) {"file_cache_chunk_size_pages", lfc_ctl == NULL,
@@ -2479,6 +2672,9 @@ lfc_get_stats(size_t *num_entries)
 									lfc_ctl ? lfc_ctl->pinned : 0 };
 	entries[n++] = (LfcStatsEntry) {"file_cache_prewarm_state_max_bytes", lfc_ctl == NULL,
 									lfc_max_size > 0 ? state_bytes : 0 };
+	/* 只表示本实例原生协议可用；调用方还必须检查原扩展 SQL 目录。 */
+	entries[n++] = (LfcStatsEntry) {"file_cache_prewarm_task_protocol", lfc_ctl == NULL,
+										lfc_ctl && lfc_ctl->prewarm_task_key_available ? 2 : 0 };
 	Assert(n <= MAX_ENTRIES);
 #undef MAX_ENTRIES
 
@@ -2646,6 +2842,221 @@ prewarm_local_cache(PG_FUNCTION_ARGS)
 	lfc_prewarm(fcs, n_workers);
 
 	PG_RETURN_NULL();
+}
+
+/* v2 控制入口只供已有维护身份；票据本身不授予任何资源额度。 */
+static void
+lfc_prewarm_require_task_protocol(void)
+{
+	if (!superuser())
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("original prewarm task control requires maintenance authority")));
+	if (lfc_ctl == NULL || !lfc_ctl->prewarm_task_key_available)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("original prewarm task protocol is unavailable")));
+}
+
+static uint64
+lfc_prewarm_read_ticket(text *value, char ticket[LFC_TASK_TOKEN_LENGTH + 1])
+{
+	uint64 sequence;
+
+	if (VARSIZE_ANY_EXHDR(value) != LFC_TASK_TOKEN_LENGTH)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("original prewarm task identity rejected")));
+	memcpy(ticket, VARDATA_ANY(value), LFC_TASK_TOKEN_LENGTH);
+	ticket[LFC_TASK_TOKEN_LENGTH] = '\0';
+	if (!lfc_task_verify_token(lfc_ctl->prewarm_task_key, ticket, LFC_TASK_TOKEN_LENGTH,
+							 GetUserId(), MyDatabaseId, &sequence))
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("original prewarm task identity rejected")));
+	return sequence;
+}
+
+static Datum
+lfc_prewarm_receipt_json(const char *ticket, const LfcPrewarmReceipt *receipt)
+{
+	StringInfoData output;
+	const char *phase;
+
+	if (!receipt->observation.known)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("original prewarm task state is unknown")));
+	if (receipt->observation.superseded)
+		phase = "superseded";
+	else
+	{
+		switch (receipt->observation.phase)
+		{
+			case LFC_TASK_RESERVED: phase = "reserved"; break;
+			case LFC_TASK_PREPARING: phase = "preparing"; break;
+			case LFC_TASK_RUNNING: phase = "running"; break;
+			case LFC_TASK_STOPPED: phase = "stopped"; break;
+			case LFC_TASK_RETAINED: phase = "retained"; break;
+			default: elog(ERROR, "original prewarm task phase is unknown");
+		}
+	}
+	initStringInfo(&output);
+	appendStringInfo(&output, "{\"version\":2,\"scope\":\"original_prewarmer_task\","
+					 "\"release_authorized\":false,\"ticket\":\"%s\",\"state\":\"%s\","
+					 "\"quiescent\":%s,\"counters\":", ticket, phase,
+					 receipt->observation.quiescent ? "true" : "false");
+	if (!receipt->observation.counters_available)
+		appendStringInfoString(&output, "null}");
+	else
+		appendStringInfo(&output, "{\"total_pages\":%u,\"prewarmed_pages\":%u,"
+						 "\"skipped_pages\":%u,\"active_workers\":%u}}",
+						 receipt->total_pages, receipt->prewarmed_pages,
+						 receipt->skipped_pages, receipt->active_workers);
+	return DirectFunctionCall1(jsonb_in, CStringGetDatum(output.data));
+}
+
+PG_FUNCTION_INFO_V1(begin_prewarm_task);
+Datum
+begin_prewarm_task(PG_FUNCTION_ARGS)
+{
+	LfcPrewarmIdentity next;
+	LfcPrewarmReserveResult status;
+	LfcPrewarmActor actor;
+	char ticket[LFC_TASK_TOKEN_LENGTH + 1];
+
+	lfc_prewarm_require_task_protocol();
+	lfc_register_exit_cleanup();
+	actor = lfc_prewarm_actor();
+	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	if (!lfc_prewarm_may_start_locked(0))
+	{
+		LWLockRelease(lfc_lock);
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("another original prewarm task remains active")));
+	}
+	next = lfc_ctl->prewarm_identity;
+	status = lfc_task_reserve(&next, actor, lfc_prewarm_now_us(), 5000000);
+	if (status != LFC_TASK_ACCEPTED ||
+		!lfc_task_sign_token(lfc_ctl->prewarm_task_key, next.sequence,
+							 actor.user, actor.database, ticket))
+	{
+		LWLockRelease(lfc_lock);
+		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						errmsg("original prewarm task identity could not be issued")));
+	}
+	/* 只有固定记录在两次 SQL 间保留；DSM/Worker 必须等原 Backend 执行。 */
+	lfc_ctl->prewarm_identity = next;
+	lfc_ctl->prewarm_active = true;
+	LWLockRelease(lfc_lock);
+	PG_RETURN_TEXT_P(cstring_to_text(ticket));
+}
+
+PG_FUNCTION_INFO_V1(get_prewarm_task);
+Datum
+get_prewarm_task(PG_FUNCTION_ARGS)
+{
+	char ticket[LFC_TASK_TOKEN_LENGTH + 1];
+	uint64 sequence;
+	LfcPrewarmReceipt receipt;
+
+	lfc_prewarm_require_task_protocol();
+	sequence = lfc_prewarm_read_ticket(PG_GETARG_TEXT_PP(0), ticket);
+	LWLockAcquire(lfc_lock, LW_SHARED);
+	lfc_prewarm_capture_locked(sequence, &receipt);
+	LWLockRelease(lfc_lock);
+	return lfc_prewarm_receipt_json(ticket, &receipt);
+}
+
+PG_FUNCTION_INFO_V1(abandon_prewarm_task);
+Datum
+abandon_prewarm_task(PG_FUNCTION_ARGS)
+{
+	char ticket[LFC_TASK_TOKEN_LENGTH + 1];
+	uint64 sequence;
+	LfcPrewarmReceipt receipt;
+	LfcPrewarmIdentity *identity;
+
+	lfc_prewarm_require_task_protocol();
+	sequence = lfc_prewarm_read_ticket(PG_GETARG_TEXT_PP(0), ticket);
+	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	identity = &lfc_ctl->prewarm_identity;
+	if (identity->sequence == sequence && identity->phase == LFC_TASK_RESERVED &&
+		identity->owner.user == GetUserId() && identity->owner.database == MyDatabaseId)
+	{
+		(void) lfc_task_finish(identity, sequence, true, true);
+		lfc_ctl->prewarm_active = lfc_task_active(identity);
+	}
+	lfc_prewarm_capture_locked(sequence, &receipt);
+	LWLockRelease(lfc_lock);
+	return lfc_prewarm_receipt_json(ticket, &receipt);
+}
+
+typedef struct LfcPrewarmReservationGuard
+{
+	uint64 sequence;
+} LfcPrewarmReservationGuard;
+
+static void
+lfc_prewarm_abandon_guarded(int code, Datum arg)
+{
+	LfcPrewarmReservationGuard *guard = (LfcPrewarmReservationGuard *) DatumGetPointer(arg);
+	LfcPrewarmIdentity *identity;
+	bool held = LWLockHeldByMe(lfc_lock);
+
+	if (!held)
+		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	identity = &lfc_ctl->prewarm_identity;
+	if (identity->sequence == guard->sequence && identity->owner.backend == MyProcPid &&
+		(identity->phase == LFC_TASK_RESERVED || identity->phase == LFC_TASK_PREPARING) &&
+		!identity->resources_started)
+	{
+		(void) lfc_task_finish(identity, guard->sequence, true, true);
+		lfc_ctl->prewarm_active = lfc_task_active(identity);
+	}
+	LWLockRelease(lfc_lock);
+}
+
+PG_FUNCTION_INFO_V1(prewarm_local_cache_task);
+Datum
+prewarm_local_cache_task(PG_FUNCTION_ARGS)
+{
+	char ticket[LFC_TASK_TOKEN_LENGTH + 1];
+	uint64 sequence;
+	LfcPrewarmReceipt receipt = {0};
+	LfcPrewarmReservationGuard *guard;
+	Datum result = (Datum) 0;
+
+	lfc_prewarm_require_task_protocol();
+	sequence = lfc_prewarm_read_ticket(PG_GETARG_TEXT_PP(1), ticket);
+	lfc_register_exit_cleanup();
+	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	if (!lfc_prewarm_may_start_locked(sequence))
+	{
+		LWLockRelease(lfc_lock);
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("original prewarm reservation or Backend differs")));
+	}
+	LWLockRelease(lfc_lock);
+	guard = palloc(sizeof(*guard));
+	guard->sequence = sequence;
+	PG_ENSURE_ERROR_CLEANUP(lfc_prewarm_abandon_guarded, PointerGetDatum(guard));
+	{
+		FileCacheState *state = (FileCacheState *) PG_GETARG_BYTEA_P(0);
+		uint32 workers = PG_GETARG_UINT32(2);
+
+		lfc_prewarm_run(state, workers, sequence, &receipt);
+		if (receipt.sequence == 0)
+		{
+			/* 被禁用/已满等正常跳过没有启动资源，也不读另一任务的页数。 */
+			lfc_prewarm_abandon_guarded(0, PointerGetDatum(guard));
+			LWLockAcquire(lfc_lock, LW_SHARED);
+			lfc_prewarm_capture_locked(sequence, &receipt);
+			LWLockRelease(lfc_lock);
+		}
+		if (!receipt.observation.quiescent)
+			ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							errmsg("original prewarm task completion remains unconfirmed")));
+		result = lfc_prewarm_receipt_json(ticket, &receipt);
+	}
+	PG_END_ENSURE_ERROR_CLEANUP(lfc_prewarm_abandon_guarded, PointerGetDatum(guard));
+	pfree(guard);
+	return result;
 }
 
 PG_FUNCTION_INFO_V1(get_prewarm_info);

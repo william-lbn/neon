@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 mod metadata;
+mod task;
 
 /// A pair of url and a token to query endpoint storage for LFC prewarm-related tasks
 struct EndpointStoragePair {
@@ -22,12 +23,22 @@ struct EndpointStoragePair {
 
 const KEY: &str = "lfc_state";
 
-// 正常结束与取消共用退出判据；NULL、未知和未退出均不能授予终态。
-fn require_stopped_prewarm_workers(active: Option<i32>) -> Result<()> {
-    if active != Some(0) {
-        bail!("original LFC prewarm worker exit remains unconfirmed");
-    }
-    Ok(())
+// 只撤销尚未开始资源的原预约；已运行/未知任务由原管理器收尾。
+async fn abandon_original_prewarm(
+    client: &tokio_postgres::Client,
+    ticket: &task::Ticket,
+) -> Result<task::Receipt> {
+    let row = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.query_one(
+            "SELECT neon.abandon_prewarm_task($1)::text",
+            &[&ticket.as_str()],
+        ),
+    )
+    .await
+    .context("waiting for original LFC task exit observation")?
+    .context("reading original LFC task exit observation")?;
+    task::Receipt::parse(row.try_get::<_, &str>(0)?, ticket)
 }
 
 impl EndpointStoragePair {
@@ -144,6 +155,37 @@ impl ComputeNode {
             return Ok(LfcPrewarmState::Skipped);
         };
 
+        // 原生二进制与本数据库目录分别确认。旧 Reader 目录没有新 SQL 时
+        // 跳过可选预热，不退回无原任务身份的全局统计路径。
+        let protocols = select! {
+            _ = token.cancelled() => return Ok(LfcPrewarmState::Cancelled),
+            rows = client.query(
+                "SELECT lfc_value FROM neon.neon_get_lfc_stats() AS stats(lfc_key text, lfc_value bigint) \
+                 WHERE lfc_key = 'file_cache_prewarm_task_protocol' \
+                 AND pg_catalog.to_regprocedure('neon.begin_prewarm_task()') IS NOT NULL \
+                 AND pg_catalog.to_regprocedure('neon.prewarm_local_cache_task(bytea,text,integer)') IS NOT NULL \
+                 AND pg_catalog.to_regprocedure('neon.get_prewarm_task(text)') IS NOT NULL \
+                 AND pg_catalog.to_regprocedure('neon.abandon_prewarm_task(text)') IS NOT NULL",
+                &[],
+            ) => rows,
+        }
+        .context("reading original native LFC task protocol")?;
+        match protocols.as_slice() {
+            [row] if row.try_get::<_, Option<i64>>(0)? == Some(2) => {}
+            [] => {
+                info!("skipping optional LFC prewarm: original native task protocol unavailable");
+                return Ok(LfcPrewarmState::Skipped);
+            }
+            [row]
+                if row
+                    .try_get::<_, Option<i64>>(0)?
+                    .is_none_or(|value| value == 0) =>
+            {
+                return Ok(LfcPrewarmState::Skipped);
+            }
+            _ => bail!("invalid or duplicate native LFC task protocol"),
+        }
+
         info!(%url, "requesting LFC state from endpoint storage");
         let mut now = Instant::now();
         let request = Client::new().get(&url).bearer_auth(storage_token);
@@ -185,27 +227,43 @@ impl ComputeNode {
 
         let statement = select! {
             _ = token.cancelled() => return Ok(LfcPrewarmState::Cancelled),
-            statement = client.prepare("select neon.prewarm_local_cache($1)") => statement,
+            statement = client.prepare("SELECT neon.prewarm_local_cache_task($1, $2)::text") => statement,
         }
-        .context("preparing neon.prewarm_local_cache()")?;
+        .context("preparing original LFC prewarm task")?;
         let pg_token = client.cancel_token();
-        let params: &[&(dyn postgres_types::ToSql + Sync)] = &[&uncompressed];
         if token.is_cancelled() {
             return Ok(LfcPrewarmState::Cancelled);
         }
+
+        let reservation = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.query_one("SELECT neon.begin_prewarm_task()", &[]),
+        )
+        .await
+        .context("waiting for original LFC task reservation")?
+        .context("reserving original LFC prewarm task")?;
+        let ticket = task::Ticket::parse(reservation.try_get(0)?)?;
+        if token.is_cancelled() {
+            abandon_original_prewarm(&client, &ticket)
+                .await?
+                .require_quiescent()?;
+            return Ok(LfcPrewarmState::Cancelled);
+        }
+        let params: &[&(dyn postgres_types::ToSql + Sync)] = &[&uncompressed, &ticket.as_str()];
 
         // BindComplete can stay buffered until Execute ends. Poll the original
         // query while dispatching CancelRequest on this dedicated connection.
         // A first request sent before Execute can be ignored by PostgreSQL.
         let query = client.query_one(&statement, params);
         tokio::pin!(query);
-        select! {
+        let receipt = select! {
             biased;
             result = &mut query => {
-                result.context("loading LFC state into postgres")?;
+                let row = result.context("loading original LFC state into postgres")?;
+                task::Receipt::parse(row.try_get::<_, &str>(0)?, &ticket)?
             }
             _ = token.cancelled() => {
-                let deadline = tokio::time::sleep(Duration::from_secs(5));
+                let deadline = tokio::time::sleep(Duration::from_secs(10));
                 tokio::pin!(deadline);
                 let mut retry = tokio::time::interval(Duration::from_millis(250));
                 retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -216,9 +274,9 @@ impl ComputeNode {
                         result = &mut query => break result,
                         _ = &mut deadline => {
                             if !sent {
-                                warn!("LFC cancellation dispatch unconfirmed, waiting for original query");
+                                warn!("LFC cancellation dispatch remained unconfirmed");
                             }
-                            break query.await;
+                            bail!("original LFC prewarm cancellation and task exit remain unconfirmed");
                         }
                         dispatch = async {
                             retry.tick().await;
@@ -228,40 +286,24 @@ impl ComputeNode {
                 };
                 // 原生取消有界收尾；若 worker/注册结果仍未知，保留原任务并拒绝
                 // 将 CancelRequest 或 QUERY_CANCELED 单独作为“已完全取消”。
-                let cancelled = match result {
-                    Ok(_) if sent => true,
+                match result {
+                    Ok(row) => {
+                        task::Receipt::parse(row.try_get::<_, &str>(0)?, &ticket)?.require_quiescent()?;
+                    }
                     Err(err) if err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) => {
-                        true
+                        abandon_original_prewarm(&client, &ticket).await?.require_quiescent()?;
                     }
-                    other => {
-                        other.context("waiting for original LFC prewarm after cancellation")?;
-                        false
+                    Err(err) => {
+                        return Err(err).context("waiting for original LFC prewarm after cancellation");
                     }
-                };
-                if cancelled {
-                    let row = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        client.query_one("SELECT active_workers FROM neon.get_prewarm_info()", &[]),
-                    )
-                    .await
-                    .context("waiting for original LFC worker exit observation")?
-                    .context("reading original LFC worker exit observation")?;
-                    let active: Option<i32> = row.try_get(0).context("reading active LFC workers")?;
-                    require_stopped_prewarm_workers(active)?;
-                    return Ok(LfcPrewarmState::Cancelled);
                 }
+                return Ok(LfcPrewarmState::Cancelled);
             }
-        }
+        };
         let prewarm_time_ms = now.elapsed().as_millis() as u32;
-
-        let row = client
-            .query_one("select * from neon.get_prewarm_info()", &[])
-            .await
-            .context("querying prewarm info")?;
-        require_stopped_prewarm_workers(row.try_get("active_workers")?)?;
-        let total = row.try_get(0).context("reading total LFC pages")?;
-        let prewarmed = row.try_get(1).context("reading prewarmed LFC pages")?;
-        let skipped = row.try_get(2).context("reading skipped LFC pages")?;
+        let Some((total, prewarmed, skipped)) = receipt.completion()? else {
+            return Ok(LfcPrewarmState::Skipped);
+        };
 
         Ok(LfcPrewarmState::Completed {
             total,

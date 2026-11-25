@@ -11,6 +11,7 @@ static void probe_prewarm_injection(const char *name);
 #define NEON_INJECTION_POINT(name) probe_prewarm_injection(name)
 #include "../file_cache.c"
 #include "catalog/pg_tablespace_d.h"
+#include "lfc_task_auth_probe.c"
 
 PG_MODULE_MAGIC;
 
@@ -148,9 +149,8 @@ lfc_test_network_worker(PG_FUNCTION_ARGS)
     PG_RETURN_INT32(worker);
 }
 
-PG_FUNCTION_INFO_V1(lfc_test_prewarm);
-Datum
-lfc_test_prewarm(PG_FUNCTION_ARGS)
+static FileCacheState *
+probe_prewarm_manifest(void)
 {
     const uint32 chunks = 9, chunk_log = 2, blocks = chunks << chunk_log;
     const uint32 pages[] = {4, 7, 8, 13, 24, 31, 35};
@@ -168,6 +168,21 @@ lfc_test_prewarm(PG_FUNCTION_ARGS)
                       MAIN_FORKNUM, i << chunk_log);
     for (uint32 i = 0; i < lengthof(pages); i++)
         BITMAP_SET(bitmap, pages[i]);
+    return state;
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_manifest);
+Datum
+lfc_test_manifest(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_BYTEA_P((bytea *) probe_prewarm_manifest());
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_prewarm);
+Datum
+lfc_test_prewarm(PG_FUNCTION_ARGS)
+{
+    FileCacheState *state = probe_prewarm_manifest();
     lfc_prewarm(state, PG_GETARG_UINT32(0));
     pfree(state);
     PG_RETURN_VOID();

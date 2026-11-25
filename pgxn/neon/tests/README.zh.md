@@ -13,6 +13,9 @@ cc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 cc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
   -fno-omit-frame-pointer -pthread tests/lfc_descriptor_tracker_test.c -o /tmp/lfc-fd-test
 /tmp/lfc-fd-test
+cc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -fno-omit-frame-pointer tests/lfc_prewarm_task_test.c -o /tmp/lfc-task-test
+/tmp/lfc-task-test
 ```
 
 描述符测试使用真实多进程和 VFS，覆盖 unlink/recreate 后旧 fd 继续存在、多个退役代次、正常/未清理退出、关闭失败与计数溢出。它只证明描述符记账边界，不证明内核异步 writeback 或物理预算释放。
@@ -34,3 +37,11 @@ python3 -B pgxn/neon/tests/lfc_pg_component.py /path/to/build-root /tmp/new-lfc-
 同一组件驱动还用四个真实 PG 后端共同调用原限速函数，覆盖聚合许可速率、SIGSTOP/SIGCONT 后不集中兑现旧时隙、取消后迅速退出及后继请求，不把请求许可速率写成网络层绝对带宽。
 
 真实管理器通过原生动态 worker 验证稀疏 chunk 分区、同一 bitmap 字节的缓存命中清位、Worker 异常、部分注册失败、SQL 取消保留原 SQLSTATE、后继任务以及父进程 FATAL 清理。一个被 SIGSTOP 的原 Worker 使退出无法确认；父任务必须继续 active、拒绝覆盖，并在新 postmaster boot 后恢复。驱动核实该 PID 的父进程与二进制，finally 恢复 SIGCONT，关闭自己的数据库。受控预取不验证 Pageserver、远端 I/O、Guest/normal 或 Host 释放。
+
+`lfc_prewarm_task_test.c` 验证原任务状态机、零资源预约的退出/过期、原 Actor、序号耗尽、未知保留和错序号。PG 组件还调用原 C 管理入口，验证真实 Backend/user/database、HMAC/新 boot、重复执行、取消和旧回执不借后继计数。`lfc_task_component.py` 仅使用显式空 1.19 目录夹具来执行本仓 1.19↔1.20 的原升级/降级脚本及 ACL，不能把它写成完整 Neon 扩展安装验证。
+
+新维护 SQL 的原票据仅观察预热管理器；所有回执都保持 `release_authorized=false`。Compute_ctl 严格解码单元位于 `compute_tools/src/compute_prewarm/task.rs`，须在实际库目标执行，不能用二进制目标的零测试输出代替：
+
+```sh
+cargo test --locked --offline -p compute_tools --lib compute_prewarm:: -- --test-threads=1
+```
