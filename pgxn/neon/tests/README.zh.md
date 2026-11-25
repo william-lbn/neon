@@ -19,7 +19,7 @@ cc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 
 ## 真实 PG17/18 后端组件
 
-`lfc_pg_probe.c` 直接包含本仓 `file_cache.c`；驱动还编译本仓的 `hll.c` 和 `neon_utils.c`。`communicator` 和页面 LSN 接口在此夹具中不可达，误调用立即报错；不使用旧业务镜像。测试模块不进入发行 Makefile。
+`lfc_pg_probe.c` 直接包含本仓 `file_cache.c`；驱动还编译本仓的 `hll.c` 和 `neon_utils.c`。页面 LSN 接口不可达，预取默认报错；测试显式选择的受控模式只校验原请求/回包的标签及顺序，或等待取消，不产生页面、不访问网络。编译时仅将 worker 库路径指向本夹具，产品默认仍为 `neon`。不使用旧业务镜像，测试模块不进入发行 Makefile。
 
 在独立 Linux 构建根准备从准确 Neon gitlink 构建安装的 `headers-pg17/`、`headers-pg18/`，并建立 `evidence/`。需要 `cc`、libcurl 开发库、Python3、runuser、nobody 用户，以及创建专用非特权 PG 测试实例的权限。指定一个尚不存在的测试根：
 
@@ -31,4 +31,6 @@ python3 -B pgxn/neon/tests/lfc_pg_component.py /path/to/build-root /tmp/new-lfc-
 
 测试输出包含准确范围。`descriptor_drain.status=drained` 只说明本 boot 内计数覆盖的 LFC 描述符均退出；顶层 `release_proven` 和 `release_authorized` 仍为 false。父 normal/Host 预算必须等独立完整结算证明。
 
-同一组件驱动还用四个真实 PG 后端共同调用原限速函数，覆盖聚合许可速率、SIGSTOP/SIGCONT 后不集中兑现旧时隙、取消后迅速退出及后继请求。该部分不运行 Pageserver 或完整预热管理器，不把请求许可速率写成网络层绝对带宽。
+同一组件驱动还用四个真实 PG 后端共同调用原限速函数，覆盖聚合许可速率、SIGSTOP/SIGCONT 后不集中兑现旧时隙、取消后迅速退出及后继请求，不把请求许可速率写成网络层绝对带宽。
+
+真实管理器通过原生动态 worker 验证稀疏 chunk 分区、同一 bitmap 字节的缓存命中清位、Worker 异常、部分注册失败、SQL 取消保留原 SQLSTATE、后继任务以及父进程 FATAL 清理。一个被 SIGSTOP 的原 Worker 使退出无法确认；父任务必须继续 active、拒绝覆盖，并在新 postmaster boot 后恢复。驱动核实该 PID 的父进程与二进制，finally 恢复 SIGCONT，关闭自己的数据库。受控预取不验证 Pageserver、远端 I/O、Guest/normal 或 Host 释放。

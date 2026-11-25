@@ -21,6 +21,15 @@ struct EndpointStoragePair {
 }
 
 const KEY: &str = "lfc_state";
+
+// 正常结束与取消共用退出判据；NULL、未知和未退出均不能授予终态。
+fn require_stopped_prewarm_workers(active: Option<i32>) -> Result<()> {
+    if active != Some(0) {
+        bail!("original LFC prewarm worker exit remains unconfirmed");
+    }
+    Ok(())
+}
+
 impl EndpointStoragePair {
     /// endpoint_id is set to None while prewarming from other endpoint, see compute_promote.rs
     /// If not None, takes precedence over pspec.spec.endpoint_id
@@ -217,16 +226,29 @@ impl ComputeNode {
                         } => sent |= dispatch.is_ok(),
                     }
                 };
-                // PostgreSQL joins the original background workers before
-                // this SQL resolves, even when its C handler catches SIGINT.
-                match result {
-                    Ok(_) if sent => return Ok(LfcPrewarmState::Cancelled),
+                // 原生取消有界收尾；若 worker/注册结果仍未知，保留原任务并拒绝
+                // 将 CancelRequest 或 QUERY_CANCELED 单独作为“已完全取消”。
+                let cancelled = match result {
+                    Ok(_) if sent => true,
                     Err(err) if err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) => {
-                        return Ok(LfcPrewarmState::Cancelled);
+                        true
                     }
                     other => {
                         other.context("waiting for original LFC prewarm after cancellation")?;
+                        false
                     }
+                };
+                if cancelled {
+                    let row = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        client.query_one("SELECT active_workers FROM neon.get_prewarm_info()", &[]),
+                    )
+                    .await
+                    .context("waiting for original LFC worker exit observation")?
+                    .context("reading original LFC worker exit observation")?;
+                    let active: Option<i32> = row.try_get(0).context("reading active LFC workers")?;
+                    require_stopped_prewarm_workers(active)?;
+                    return Ok(LfcPrewarmState::Cancelled);
                 }
             }
         }
@@ -236,6 +258,7 @@ impl ComputeNode {
             .query_one("select * from neon.get_prewarm_info()", &[])
             .await
             .context("querying prewarm info")?;
+        require_stopped_prewarm_workers(row.try_get("active_workers")?)?;
         let total = row.try_get(0).context("reading total LFC pages")?;
         let prewarmed = row.try_get(1).context("reading prewarmed LFC pages")?;
         let skipped = row.try_get(2).context("reading skipped LFC pages")?;

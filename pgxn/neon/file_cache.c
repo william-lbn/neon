@@ -112,6 +112,10 @@
 #define MAX_BLOCKS_PER_CHUNK_LOG  7 /* 1Mb chunk */
 #define MAX_BLOCKS_PER_CHUNK	  (1 << MAX_BLOCKS_PER_CHUNK_LOG)
 
+#ifndef NEON_LFC_PREWARM_LIBRARY
+#define NEON_LFC_PREWARM_LIBRARY "neon"
+#endif
+
 #define MB					((uint64)1024*1024)
 
 #define SIZE_MB_TO_CHUNKS(size) ((uint32)((size) * MB / BLCKSZ >> lfc_chunk_size_log))
@@ -926,6 +930,88 @@ lfc_get_state(size_t max_entries)
 	return fcs;
 }
 
+/* 注册后的句柄放在堆上，ERROR/FATAL 的 longjmp 不得丢失已启动的原任务。 */
+typedef struct LfcPrewarmTask
+{
+	dsm_segment *segment;
+	BackgroundWorkerHandle *workers[MAX_PREWARM_WORKERS];
+	uint32 registered;
+	bool published;
+	bool registration_unknown;
+} LfcPrewarmTask;
+
+/*
+ * 只清理本次发布的任务。取消等待最多五秒；停机未知、核心注册已发布但
+ * 句柄分配失败等情况继续保留 active，禁止后继覆盖原 DSM/worker 身份。
+ * 不吞掉原异常，不在锁内等待，不把“已发 SIGTERM”当作已退出。
+ */
+static void
+lfc_prewarm_error_cleanup(int code, Datum arg)
+{
+	LfcPrewarmTask *task = (LfcPrewarmTask *) DatumGetPointer(arg);
+	instr_time started, now;
+	bool stopped;
+
+	if (!task->published)
+	{
+		if (task->segment != NULL)
+		{
+			dsm_detach(task->segment);
+			task->segment = NULL;
+		}
+		if (LWLockHeldByMe(lfc_lock))
+			LWLockRelease(lfc_lock);
+		return;
+	}
+	if (LWLockHeldByMe(lfc_lock))
+		LWLockRelease(lfc_lock);
+	HOLD_INTERRUPTS();
+	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	lfc_ctl->prewarm_canceled = true;
+	LWLockRelease(lfc_lock);
+	for (uint32 i = 0; i < task->registered; i++)
+		TerminateBackgroundWorker(task->workers[i]);
+	INSTR_TIME_SET_CURRENT(started);
+	for (;;)
+	{
+		stopped = !task->registration_unknown;
+		ResetLatch(MyLatch);
+		for (uint32 i = 0; i < task->registered; i++)
+		{
+			pid_t pid;
+
+			if (GetBackgroundWorkerPid(task->workers[i], &pid) != BGWH_STOPPED)
+				stopped = false;
+		}
+		if (stopped)
+			break;
+		INSTR_TIME_SET_CURRENT(now);
+		INSTR_TIME_SUBTRACT(now, started);
+		if (task->registration_unknown || INSTR_TIME_GET_MILLISEC(now) >= 5000 ||
+			(WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_POSTMASTER_DEATH,
+					   10L, PG_WAIT_EXTENSION) & WL_POSTMASTER_DEATH))
+			break;
+	}
+	if (stopped)
+	{
+		/* 没有 worker 再使用原段，先撤掉父 attachment 再允许后继。 */
+		if (task->segment != NULL)
+		{
+			dsm_detach(task->segment);
+			task->segment = NULL;
+		}
+		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+		for (uint32 i = 0; i < lfc_ctl->n_prewarm_workers; i++)
+			if (!lfc_ctl->prewarm_workers[i].completed)
+				lfc_ctl->prewarm_workers[i].completed = GetCurrentTimestamp();
+		lfc_ctl->prewarm_active = false;
+		LWLockRelease(lfc_lock);
+		task->published = false;
+	}
+	RESUME_INTERRUPTS();
+	/* 未确认退出时，原 ResourceOwner/退出路径负责剩余 attachment。 */
+}
+
 /*
  * Prewarm LFC cache to the specified state. It uses lfc_prefetch function to load prewarmed page without hoilding shared buffer lock
  * and avoid race conditions with other backends.
@@ -945,13 +1031,18 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 	FileCacheState *selected;
 	uint8 *selected_bitmap;
 	dsm_segment *seg;
-	BackgroundWorkerHandle* bgw_handle[MAX_PREWARM_WORKERS];
+	LfcPrewarmTask *task;
 
 
 	/* ensure_opened 与描述符计数都受原锁保护；关闭的缓存不能被预热重开。 */
 	if (lfc_ctl == NULL)
 		return;
 	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	if (lfc_ctl->prewarm_active)
+	{
+		LWLockRelease(lfc_lock);
+		elog(ERROR, "LFC: skip prewarm because another prewarm is still active");
+	}
 	if (!LFC_ENABLED() || !lfc_ensure_opened())
 	{
 		LWLockRelease(lfc_lock);
@@ -1011,15 +1102,8 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 		(n_entries == fcs->n_chunks && selected_pages != fcs->n_pages))
 		elog(ERROR, "LFC: Invalid file cache state page count: %u", fcs->n_pages);
 
+	task = palloc0(sizeof(*task));
 	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
-
-	/* Do not prewarm more entries than LFC limit */
-	if (lfc_ctl->limit <= lfc_ctl->size)
-	{
-		elog(LOG, "LFC: skip prewarm because LFC is already filled");
-		LWLockRelease(lfc_lock);
-		return;
-	}
 
 	if (lfc_ctl->prewarm_active)
 	{
@@ -1027,120 +1111,120 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 		elog(ERROR, "LFC: skip prewarm because another prewarm is still active");
 	}
 
-	/*
-	 * 目标只消费已验证的前缀，因此DSM也只承担该前缀的实际成本。来源
-	 * chunk粒度可能与当前配置不同，不能用依赖lfc_blocks_per_chunk的
-	 * SIZE_FOR_CHUNKS宏；bitmap必须从来源尾部复制到新n_chunks之后。
-	 */
-	selected_size = sizeof(FileCacheState) + n_entries * sizeof(BufferTag)
-		+ (selected_blocks + 7) / 8;
-	NEON_INJECTION_POINT("neon-lfc-prewarm-before-dsm-create");
-	seg = dsm_create(selected_size, 0);
-	selected = (FileCacheState *) dsm_segment_address(seg);
-	memcpy(selected, fcs, sizeof(FileCacheState) + n_entries * sizeof(BufferTag));
-	SET_VARSIZE(selected, selected_size);
-	selected->n_chunks = n_entries;
-	selected->n_pages = selected_pages;
-	selected_bitmap = FILE_CACHE_STATE_BITMAP(selected);
-	memcpy(selected_bitmap, bitmap, (selected_blocks + 7) / 8);
-	if (selected_blocks % 8 != 0)
-		selected_bitmap[selected_blocks / 8] &= (1U << (selected_blocks % 8)) - 1;
-	NEON_INJECTION_POINT("neon-lfc-prewarm-after-dsm-create");
-
-	/*
-	 * 分配及初始化成功后，才在原排他锁内一次发布handle与active。分配
-	 * ERROR时尚未改变共享预热状态，PG原事务清理会释放LWLock及本请求
-	 * ResourceOwner持有的DSM；后继请求无需重启或手工清除active。保持
-	 * 此处排他，避免多个后端在锁外为同一预热并发占用额外DSM预算。
-	 */
-	lfc_ctl->n_prewarm_entries = n_entries;
-	lfc_ctl->n_prewarm_workers = n_workers;
-	lfc_ctl->prewarm_active = true;
-	lfc_ctl->prewarm_canceled = false;
-	lfc_ctl->prewarm_batch = prewarm_batch;
-	lfc_ctl->prewarm_rate_bytes = (uint64) lfc_prewarm_rate_kb * 1024;
-	lfc_ctl->prewarm_next_request_us = 0;
-	lfc_ctl->total_prewarm_pages = selected_pages;
-	lfc_ctl->prewarm_lfc_state_handle = dsm_segment_handle(seg);
-	memset(lfc_ctl->prewarm_workers, 0, n_workers*sizeof(PrewarmWorkerState));
-
-	LWLockRelease(lfc_lock);
-
-	/* Spawn background workers */
-	for (uint32 i = 0; i < n_workers; i++)
+	/* Do not prewarm more entries than LFC limit */
+	if (lfc_ctl->limit <= lfc_ctl->size)
 	{
-		BackgroundWorker worker = {0};
-
-		worker.bgw_flags = BGWORKER_SHMEM_ACCESS;
-		worker.bgw_start_time = BgWorkerStart_ConsistentState;
-		worker.bgw_restart_time = BGW_NEVER_RESTART;
-		strcpy(worker.bgw_library_name, "neon");
-		strcpy(worker.bgw_function_name, "lfc_prewarm_main");
-		snprintf(worker.bgw_name, BGW_MAXLEN, "LFC prewarm worker %d", i+1);
-		strcpy(worker.bgw_type, "LFC prewarm worker");
-		worker.bgw_main_arg = Int32GetDatum(i);
-		/* must set notify PID to wait for shutdown */
-		worker.bgw_notify_pid = MyProcPid;
-
-		if (!RegisterDynamicBackgroundWorker(&worker, &bgw_handle[i]))
-		{
-			ereport(LOG,
-					(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
-					 errmsg("LFC: registering dynamic bgworker prewarm failed"),
-					 errhint("Consider increasing the configuration parameter \"%s\".", "max_worker_processes")));
-			/*
-			 * 未注册的槽已终止。与get_prewarm_info的共享读使用同一原锁
-			 * 发布终态，不能只由读取者持锁而让完成标记在锁外改变。
-			 */
-			LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
-			for (uint32 j = i; j < n_workers; j++)
-				lfc_ctl->prewarm_workers[j].completed = GetCurrentTimestamp();
-			lfc_ctl->prewarm_canceled = true;
-			LWLockRelease(lfc_lock);
-			n_workers = i;
-			break;
-		}
+		elog(LOG, "LFC: skip prewarm because LFC is already filled");
+		LWLockRelease(lfc_lock);
+		pfree(task);
+		return;
 	}
 
-	for (uint32 i = 0; i < n_workers; i++)
+	PG_ENSURE_ERROR_CLEANUP(lfc_prewarm_error_cleanup, PointerGetDatum(task));
 	{
-		bool interrupted;
-		do
-		{
-			interrupted = false;
-			PG_TRY();
-			{
-				BgwHandleStatus status = WaitForBackgroundWorkerShutdown(bgw_handle[i]);
-				if (status != BGWH_STOPPED && status != BGWH_POSTMASTER_DIED)
-				{
-					elog(LOG, "LFC: Unexpected status of prewarm worker termination: %d", status);
-				}
-			}
-			PG_CATCH();
-			{
-				elog(LOG, "LFC: cancel prewarm");
-				lfc_ctl->prewarm_canceled = true;
-				interrupted = true;
-			}
-			PG_END_TRY();
-		} while (interrupted);
+		/*
+		 * 目标只消费已验证的前缀，因此DSM也只承担该前缀的实际成本。来源
+		 * chunk粒度可能与当前配置不同，不能用依赖lfc_blocks_per_chunk的
+		 * SIZE_FOR_CHUNKS宏；bitmap必须从来源尾部复制到新n_chunks之后。
+		 */
+		selected_size = sizeof(FileCacheState) + n_entries * sizeof(BufferTag)
+			+ (selected_blocks + 7) / 8;
+		NEON_INJECTION_POINT("neon-lfc-prewarm-before-dsm-create");
+		seg = dsm_create(selected_size, 0);
+		task->segment = seg;
+		selected = (FileCacheState *) dsm_segment_address(seg);
+		memcpy(selected, fcs, sizeof(FileCacheState) + n_entries * sizeof(BufferTag));
+		SET_VARSIZE(selected, selected_size);
+		selected->n_chunks = n_entries;
+		selected->n_pages = selected_pages;
+		selected_bitmap = FILE_CACHE_STATE_BITMAP(selected);
+		memcpy(selected_bitmap, bitmap, (selected_blocks + 7) / 8);
+		if (selected_blocks % 8 != 0)
+			selected_bitmap[selected_blocks / 8] &= (1U << (selected_blocks % 8)) - 1;
+		NEON_INJECTION_POINT("neon-lfc-prewarm-after-dsm-create");
 
-		/* 等待退出时不持LFC锁；退出后在同一临界区检查并补记异常终态。 */
-		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
-		if (!lfc_ctl->prewarm_workers[i].completed)
+		/*
+		 * 分配及初始化成功后，才在原排他锁内一次发布handle与active。分配
+		 * ERROR时尚未改变共享预热状态，PG原事务清理会释放LWLock及本请求
+		 * ResourceOwner持有的DSM；后继请求无需重启或手工清除active。保持
+		 * 此处排他，避免多个后端在锁外为同一预热并发占用额外DSM预算。
+		 */
+		lfc_ctl->n_prewarm_entries = n_entries;
+		lfc_ctl->n_prewarm_workers = n_workers;
+		lfc_ctl->prewarm_active = true;
+		lfc_ctl->prewarm_canceled = false;
+		lfc_ctl->prewarm_batch = prewarm_batch;
+		lfc_ctl->prewarm_rate_bytes = (uint64) lfc_prewarm_rate_kb * 1024;
+		lfc_ctl->prewarm_next_request_us = 0;
+		lfc_ctl->total_prewarm_pages = selected_pages;
+		lfc_ctl->prewarm_lfc_state_handle = dsm_segment_handle(seg);
+		memset(lfc_ctl->prewarm_workers, 0, n_workers*sizeof(PrewarmWorkerState));
+		task->published = true;
+
+		LWLockRelease(lfc_lock);
+		NEON_INJECTION_POINT("neon-lfc-prewarm-after-publish");
+
+		/* Spawn background workers */
+		for (uint32 i = 0; i < n_workers; i++)
 		{
-			/* Background worker doesn't set completion time: it means that it was abnormally terminated */
-			elog(LOG, "LFC: prewarm worker %d failed", i+1);
-			/* Set completion time to prevent get_prewarm_info from considering this worker as active */
-			lfc_ctl->prewarm_workers[i].completed = GetCurrentTimestamp();
+			BackgroundWorker worker = {0};
+
+			worker.bgw_flags = BGWORKER_SHMEM_ACCESS;
+			worker.bgw_start_time = BgWorkerStart_ConsistentState;
+			worker.bgw_restart_time = BGW_NEVER_RESTART;
+			strlcpy(worker.bgw_library_name, NEON_LFC_PREWARM_LIBRARY,
+					sizeof(worker.bgw_library_name));
+			strcpy(worker.bgw_function_name, "lfc_prewarm_main");
+			snprintf(worker.bgw_name, BGW_MAXLEN, "LFC prewarm worker %d", i+1);
+			strcpy(worker.bgw_type, "LFC prewarm worker");
+			worker.bgw_main_arg = Int32GetDatum(i);
+			/* must set notify PID to wait for shutdown */
+			worker.bgw_notify_pid = MyProcPid;
+
+			/* 核心 API 在共享注册后才 palloc 句柄；该间隙 OOM 不能假装未注册。 */
+			HOLD_INTERRUPTS();
+			task->registration_unknown = true;
+			if (!RegisterDynamicBackgroundWorker(&worker, &task->workers[i]))
+			{
+				task->registration_unknown = false;
+				ereport(ERROR,
+						(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
+						 errmsg("LFC: registering dynamic bgworker prewarm failed"),
+						 errhint("Consider increasing the configuration parameter \"%s\".", "max_worker_processes")));
+			}
+			task->registered++;
+			task->registration_unknown = false;
+			RESUME_INTERRUPTS();
+			CHECK_FOR_INTERRUPTS();
+			NEON_INJECTION_POINT("neon-lfc-prewarm-after-register");
 		}
+
+		for (uint32 i = 0; i < n_workers; i++)
+		{
+			if (WaitForBackgroundWorkerShutdown(task->workers[i]) != BGWH_STOPPED)
+				elog(ERROR, "LFC: prewarm worker shutdown is unconfirmed");
+
+			/* 等待退出时不持LFC锁；退出后在同一临界区检查并补记异常终态。 */
+			LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+			if (!lfc_ctl->prewarm_workers[i].completed)
+			{
+				LWLockRelease(lfc_lock);
+				elog(ERROR, "LFC: prewarm worker %d failed", i+1);
+			}
+			LWLockRelease(lfc_lock);
+		}
+		dsm_detach(seg);
+		task->segment = NULL;
+
+		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+		lfc_ctl->prewarm_active = false;
+		task->published = false;
 		LWLockRelease(lfc_lock);
 	}
-	dsm_detach(seg);
-
-	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
-	lfc_ctl->prewarm_active = false;
-	LWLockRelease(lfc_lock);
+	PG_END_ENSURE_ERROR_CLEANUP(lfc_prewarm_error_cleanup, PointerGetDatum(task));
+	for (uint32 i = 0; i < task->registered; i++)
+		pfree(task->workers[i]);
+	pfree(task);
 }
 
 /* 请求许可短暂持原锁，网络和等待均在锁外；取消最长等待 50ms 后复核。
@@ -1179,6 +1263,36 @@ lfc_prewarm_throttle(void)
 	}
 }
 
+/* 发送和接收使用同一有界分区游标，稀疏位图不能越入其他 worker 的 chunk。 */
+static bool
+lfc_prewarm_next_page(const uint8 *bitmap, size_t max_pages, size_t chunk_log,
+					 size_t workers, uint32 worker, size_t *index)
+{
+	while (*index < max_pages)
+	{
+		size_t chunk = *index >> chunk_log;
+
+		if (chunk % workers != worker)
+			*index = (chunk + 1) << chunk_log;
+		else if (BITMAP_ISSET(bitmap, *index))
+			return true;
+		else
+			(*index)++;
+	}
+	return false;
+}
+
+static bool
+lfc_prewarm_is_canceled(void)
+{
+	bool canceled;
+
+	LWLockAcquire(lfc_lock, LW_SHARED);
+	canceled = lfc_ctl->prewarm_canceled;
+	LWLockRelease(lfc_lock);
+	return canceled;
+}
+
 void
 lfc_prewarm_main(Datum main_arg)
 {
@@ -1210,6 +1324,8 @@ lfc_prewarm_main(Datum main_arg)
 	prewarm_batch = lfc_ctl->prewarm_batch;
 	fcs_chunk_size_log = fcs->chunk_size_log;
 	n_workers = lfc_ctl->n_prewarm_workers;
+	if (n_workers == 0 || worker_id >= n_workers)
+		elog(ERROR, "LFC: invalid original prewarm worker identity");
 	max_prefetch_pages = lfc_ctl->n_prewarm_entries << fcs_chunk_size_log;
 	ws = &lfc_ctl->prewarm_workers[worker_id];
 	bitmap = FILE_CACHE_STATE_BITMAP(fcs);
@@ -1219,79 +1335,64 @@ lfc_prewarm_main(Datum main_arg)
 	lfc_do_prewarm = true; /* Flag for lfc_prefetch preventing replacement of existed entries if LFC cache is full */
 
 	elog(LOG, "LFC: worker %d start prewarming", worker_id);
-	while (!lfc_ctl->prewarm_canceled)
+	while (!lfc_prewarm_is_canceled())
 	{
-		if (snd_idx < max_prefetch_pages)
+		CHECK_FOR_INTERRUPTS();
+		if (n_sent - n_received < prewarm_batch &&
+			lfc_prewarm_next_page(bitmap, max_prefetch_pages, fcs_chunk_size_log,
+								 n_workers, worker_id, &snd_idx))
 		{
-			if ((snd_idx >> fcs_chunk_size_log) % n_workers != worker_id)
+			tag = fcs->chunks[snd_idx >> fcs_chunk_size_log];
+			tag.blockNum += snd_idx & (((size_t) 1 << fcs_chunk_size_log) - 1);
+			if (!BufferTagIsValid(&tag))
+				elog(ERROR, "LFC: Invalid buffer tag: %u", tag.blockNum);
+			if (!lfc_cache_contains(BufTagGetNRelFileInfo(tag), tag.forkNum, tag.blockNum))
 			{
-				/* If there are multiple workers, split chunks between them */
-				snd_idx += 1 << fcs_chunk_size_log;
+				if (!lfc_prewarm_throttle())
+					break;
+				(void)communicator_prefetch_register_bufferv(tag, NULL, 1, NULL);
+				n_sent++;
 			}
 			else
 			{
-				if (BITMAP_ISSET(bitmap, snd_idx))
-				{
-					tag = fcs->chunks[snd_idx >> fcs_chunk_size_log];
-					tag.blockNum += snd_idx & ((1 << fcs_chunk_size_log) - 1);
-
-					if (!BufferTagIsValid(&tag)) {
-						elog(ERROR, "LFC: Invalid buffer tag: %u", tag.blockNum);
-					}
-
-					if (!lfc_cache_contains(BufTagGetNRelFileInfo(tag), tag.forkNum, tag.blockNum))
-					{
-						if (!lfc_prewarm_throttle())
-							break;
-						(void)communicator_prefetch_register_bufferv(tag, NULL, 1, NULL);
-						n_sent += 1;
-					}
-					else
-					{
-						ws->skipped_pages += 1;
-						BITMAP_CLR(bitmap, snd_idx);
-					}
-				}
-				snd_idx += 1;
+				LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+				ws->skipped_pages++;
+				/* 小 chunk 的相邻 worker 可共享同一 bitmap 字节，RMW 必须串行。 */
+				BITMAP_CLR(bitmap, snd_idx);
+				LWLockRelease(lfc_lock);
 			}
+			snd_idx++;
+			continue;
 		}
-		if (n_sent >= n_received + prewarm_batch || snd_idx == max_prefetch_pages)
+		if (n_received < n_sent)
 		{
-			if (n_received == n_sent && snd_idx == max_prefetch_pages)
-			{
-				break;
-			}
-			if ((rcv_idx >> fcs_chunk_size_log) % n_workers != worker_id)
-			{
-				/* Skip chunks processed by other workers */
-				rcv_idx += 1 << fcs_chunk_size_log;
-				continue;
-			}
+			bool received;
 
-			/* Locate next block to prefetch */
-			while (!BITMAP_ISSET(bitmap, rcv_idx))
-			{
-				rcv_idx += 1;
-			}
+			if (!lfc_prewarm_next_page(bitmap, max_prefetch_pages, fcs_chunk_size_log,
+									 n_workers, worker_id, &rcv_idx) || rcv_idx >= snd_idx)
+				elog(ERROR, "LFC: prewarm receive differs from original requests");
 			tag = fcs->chunks[rcv_idx >> fcs_chunk_size_log];
-			tag.blockNum += rcv_idx & ((1 << fcs_chunk_size_log) - 1);
-			if (communicator_prefetch_receive(tag))
-			{
+			tag.blockNum += rcv_idx & (((size_t) 1 << fcs_chunk_size_log) - 1);
+			received = communicator_prefetch_receive(tag);
+			LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+			if (received)
 				ws->prewarmed_pages += 1;
-			}
 			else
-			{
 				ws->skipped_pages += 1;
-			}
+			LWLockRelease(lfc_lock);
 			rcv_idx += 1;
 			n_received += 1;
 		}
+		else
+			break;
 	}
 	/* No need to perform prefetch cleanup here because prewarm worker will be terminated and
 	 * connection to PS dropped just after return from this function.
 	 */
-	Assert(n_sent == n_received || lfc_ctl->prewarm_canceled);
-	elog(LOG, "LFC: worker %d complete prewarming: loaded %ld pages", worker_id, (long)n_received);
+	Assert(n_sent == n_received || lfc_prewarm_is_canceled());
+	/* 收到/处理请求不等于页面已入缓存；日志使用原实际 loaded/skipped 计数。 */
+	elog(LOG, "LFC: worker %d complete prewarming: loaded %u pages, skipped %u pages",
+		 worker_id, ws->prewarmed_pages, ws->skipped_pages);
 	/*
 	 * 最后的完成标记在原锁下发布，同时使此前累计的页数对持共享锁的
 	 * 终态观察可见；逐页I/O和预取循环不增加持锁范围。
@@ -2561,7 +2662,7 @@ get_prewarm_info(PG_FUNCTION_ARGS)
 	uint32 total_pages;
 	size_t n_workers;
 
-	if (lfc_size_limit == 0)
+	if (lfc_ctl == NULL)
 		PG_RETURN_NULL();
 
 	LWLockAcquire(lfc_lock, LW_SHARED);
@@ -2579,6 +2680,9 @@ get_prewarm_info(PG_FUNCTION_ARGS)
 		skipped_pages += ws->skipped_pages;
 		active_workers += ws->completed == 0;
 	}
+	/* worker 的完成标记早于进程退出；保留中的原任务不能报告已完全退出。 */
+	if (lfc_ctl->prewarm_active && active_workers == 0)
+		active_workers = 1;
 	LWLockRelease(lfc_lock);
 
 	tupdesc = CreateTemplateTupleDesc(4);

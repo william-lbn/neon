@@ -62,9 +62,11 @@ def run(root, native, major):
     build = native/f'build{major}'
     build.mkdir()
     flags = []
+    module = native/f'lfc_probe{major}.so'
     for option in ['--cppflags', '--cflags']:
         flags += shlex.split(subprocess.check_output([original/'bin/pg_config', option], text=True))
     flags += ['-fPIC', '-Werror=implicit-function-declaration',
+              '-DNEON_LFC_PREWARM_LIBRARY="'+str(module)+'"',
               '-I'+str(original/'include/postgresql/server'), '-I'+str(original/'include'),
               '-I'+str(source)]
     objects = []
@@ -72,7 +74,6 @@ def run(root, native, major):
         obj = build/(Path(name).stem+'.o')
         subprocess.run(['cc', *flags, '-c', str(source/name), '-o', str(obj)], check=True)
         objects.append(str(obj))
-    module = native/f'lfc_probe{major}.so'
     subprocess.run(['cc', '-shared', *objects, '-lcurl', '-lm', '-o', str(module)], check=True)
     module.chmod(0o644)
     data = native/f'data{major}'
@@ -89,6 +90,7 @@ def run(root, native, major):
                      f"shared_preload_libraries='{module}'\nshared_buffers='8MB'\n"
                      "neon.max_file_cache_size='64MB'\nneon.file_cache_size_limit='32MB'\n"
                      "autovacuum=off\nmax_connections=10\n")
+        config.write("max_worker_processes=2\nmax_logical_replication_workers=0\n")
     sessions = []
     started = False
     try:
@@ -106,11 +108,23 @@ def run(root, native, major):
                                           ('lfc_test_gate_begin', 'integer', 'void'),
                                           ('lfc_test_grants', 'integer', 'integer'),
                                           ('lfc_test_gate_cancel', '', 'void'),
-                                          ('lfc_test_gate_samples', '', 'jsonb')]:
+                                          ('lfc_test_gate_samples', '', 'jsonb'),
+                                          ('lfc_test_network_mode', 'integer', 'void'),
+                                          ('lfc_test_network_requests', '', 'integer'),
+                                          ('lfc_test_network_worker', '', 'integer'),
+                                          ('lfc_test_error_stage', 'integer', 'void'),
+                                          ('lfc_test_prewarm', 'integer', 'void')]:
             controller.query(f"CREATE FUNCTION {name}({arguments}) RETURNS {returns} "
                              f"AS '{module}','{name}' LANGUAGE C STRICT")
         controller.query(f"CREATE FUNCTION lfc_state() RETURNS jsonb AS '{module}',"
                          "'neon_lfc_reclaim_state' LANGUAGE C")
+        controller.query(f"CREATE FUNCTION lfc_info(OUT total_pages integer, OUT prewarmed_pages integer, "
+                         f"OUT skipped_pages integer, OUT active_workers integer) RETURNS record AS '{module}',"
+                         "'get_prewarm_info' LANGUAGE C")
+        controller.query("CREATE FUNCTION prewarm_result(workers integer) RETURNS text LANGUAGE plpgsql AS $$ "
+                         "BEGIN PERFORM lfc_test_prewarm(workers); RETURN '00000'; "
+                         "EXCEPTION WHEN query_canceled THEN RETURN SQLSTATE; WHEN OTHERS THEN "
+                         "RAISE WARNING '%:%',SQLSTATE,SQLERRM; RETURN SQLSTATE; END $$")
         controller.query("SET statement_timeout='5s'")
         writer = Session(pg/'bin/psql', socket, port)
         reader = Session(pg/'bin/psql', socket, port)
@@ -150,6 +164,57 @@ def run(root, native, major):
         restored = controller.state()
         assert restored['enabled'] is True
         assert restored['descriptor_drain']['status'] == 'not_requested'
+        # 真实动态 worker，受控预取没有任何网络/页面来源；严格校验分区回包。
+        # 稀疏位图跨过空的本 worker chunk 和其他 worker 的非空 chunk。
+        assert writer.query('SELECT lfc_test_fill(8)') == ['t']
+        assert writer.query('SELECT lfc_test_fill(13)') == ['t']
+        for count in [1, 2]:
+            controller.query('SELECT lfc_test_network_mode(1)')
+            outcome = controller.query(f'SELECT prewarm_result({count})')
+            assert outcome == ['00000'], (count, outcome)
+            assert controller.query('SELECT lfc_test_network_requests()') == ['5']
+            assert controller.query('SELECT * FROM lfc_info()') == ['7|0|7|0']
+            assert controller.state()['prewarm_active'] is False
+        controller_pid = int(controller.query('SELECT pg_backend_pid()')[0])
+
+        def own_dsm_mappings():
+            return sorted(line for line in Path(f'/proc/{controller_pid}/maps').read_text().splitlines()
+                          if '/dev/shm/PostgreSQL' in line or '/pg_dynshmem/' in line)
+
+        before_dsm = own_dsm_mappings()
+        for stage in [1, 2, 3, 4]:
+            controller.query(f'SELECT lfc_test_error_stage({stage})')
+            assert controller.query('SELECT prewarm_result(2)') == ['XX000']
+            assert controller.state()['prewarm_active'] is False
+            assert own_dsm_mappings() == before_dsm
+            controller.query('SELECT lfc_test_error_stage(0)')
+            assert controller.query('SELECT prewarm_result(2)') == ['00000']
+        controller.query('SELECT lfc_test_network_mode(0)')
+        assert controller.query('SELECT prewarm_result(1)') == ['XX000']
+        assert controller.state()['prewarm_active'] is False
+        # 两个槽都被可取消等待占据，第三次原生注册必须失败并清理已有 worker。
+        controller.query('SELECT lfc_test_network_mode(2)')
+        assert controller.query('SELECT prewarm_result(3)') == ['53000']
+        assert controller.state()['prewarm_active'] is False
+        assert controller.query('SELECT active_workers FROM lfc_info()') == ['0']
+        owner = Session(pg/'bin/psql', socket, port)
+        sessions.append(owner)
+        owner_pid = int(owner.query('SELECT pg_backend_pid()')[0])
+        controller.query('SELECT lfc_test_network_mode(2)')
+        owner.send('SELECT prewarm_result(1)')
+        deadline = time.monotonic() + 5
+        while controller.query('SELECT lfc_test_network_requests()') == ['0']:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        cancel_at = time.monotonic()
+        assert controller.query(f'SELECT pg_cancel_backend({owner_pid})') == ['t']
+        assert owner.result() == ['57014']  # 原取消异常必须传播，不能被 C 等待循环吞掉。
+        assert time.monotonic() - cancel_at < 6
+        assert controller.query('SELECT active_workers FROM lfc_info()') == ['0']
+        assert controller.state()['prewarm_active'] is False
+        controller.query('SELECT lfc_test_network_mode(1)')
+        assert owner.query('SELECT prewarm_result(2)') == ['00000']
+        assert controller.query('SELECT * FROM lfc_info()') == ['7|0|7|0']
         # 原锁内的 open 失败必须返回并禁用缓存，不能重复申请同一把锁挂住。
         assert controller.query('SELECT lfc_test_open_failure()') == ['f']
         assert controller.state()['enabled'] is False
@@ -194,12 +259,83 @@ def run(root, native, major):
             assert worker.result() == ['2']
         assert len(json.loads(controller.query('SELECT lfc_test_gate_samples()')[0])) == 8
         controller.query('SELECT lfc_test_gate_cancel()')
+        # FATAL 退出也必须执行原任务清理，而不是遗留 active 到下一次请求。
+        controller.query('SELECT lfc_test_limit(32)')
+        fatal_owner = Session(pg/'bin/psql', socket, port)
+        sessions.append(fatal_owner)
+        fatal_pid = int(fatal_owner.query('SELECT pg_backend_pid()')[0])
+        controller.query('SELECT lfc_test_network_mode(2)')
+        fatal_owner.send('SELECT prewarm_result(1)')
+        deadline = time.monotonic() + 5
+        while controller.query('SELECT lfc_test_network_requests()') == ['0']:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert controller.query(f'SELECT pg_terminate_backend({fatal_pid})') == ['t']
+        try:
+            fatal_owner.result()
+            raise AssertionError('terminated original owner returned success')
+        except RuntimeError:
+            pass
+        fatal_owner.process.wait(timeout=10)
+        assert fatal_owner.process.returncode != 0
+        deadline = time.monotonic() + 6
+        while controller.state()['prewarm_active']:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        controller.query('SELECT lfc_test_network_mode(1)')
+        assert owner.query('SELECT prewarm_result(2)') == ['00000']
+
+        # 无法确认 worker 退出时保持原任务。停止的 PID 必须仍属于本夹具
+        # 的原 postmaster/二进制，finally 恢复它，绝不遗留 SIGSTOP 进程。
+        controller.query('SELECT lfc_test_network_mode(2)')
+        owner.send('SELECT prewarm_result(1)')
+        deadline = time.monotonic() + 5
+        while controller.query('SELECT lfc_test_network_requests()') == ['0']:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        worker_pid = int(controller.query('SELECT lfc_test_network_worker()')[0])
+        postmaster_pid = int((data/'postmaster.pid').read_text().splitlines()[0])
+        stat = Path(f'/proc/{worker_pid}/stat').read_text().rsplit(')', 1)[1].split()
+        assert int(stat[1]) == postmaster_pid
+        assert Path(f'/proc/{worker_pid}/exe').resolve() == pg/'bin/postgres'
+        try:
+            os.kill(worker_pid, signal.SIGSTOP)
+            assert controller.query(f'SELECT pg_cancel_backend({owner_pid})') == ['t']
+            assert owner.result() == ['57014']
+            assert controller.state()['prewarm_active'] is True
+            assert controller.query('SELECT active_workers FROM lfc_info()') == ['1']
+            assert controller.query('SELECT prewarm_result(1)') == ['XX000']
+        finally:
+            os.kill(worker_pid, signal.SIGCONT)
+        boot = controller.query('SELECT pg_postmaster_start_time()')
+        for session in reversed(sessions):
+            if session.process.poll() is None:
+                session.close()
+        sessions.clear()
+        subprocess.run([*as_user, str(pg/'bin/pg_ctl'), '-D', str(data), '-m', 'fast',
+                        '-w', '-t', '60', 'stop'], env=environment, check=True)
+        started = False
+        subprocess.run([*as_user, str(pg/'bin/pg_ctl'), '-D', str(data), '-l', str(data/'server.log'),
+                        '-w', '-t', '30', 'start'], env=environment, check=True)
+        started = True
+        controller = Session(pg/'bin/psql', socket, port)
+        sessions.append(controller)
+        assert controller.query('SELECT pg_postmaster_start_time()') != boot
+        controller.query('SELECT lfc_test_network_mode(1)')
+        assert controller.query('SELECT prewarm_result(2)') == ['00000']
+        assert controller.state()['prewarm_active'] is False
         result = {'major':major, 'status':'PASS', 'checks':[
             'real cross-backend write/read', 'nonzero shrink', 'old inode retained after unlink',
             'no false drain from new empty file', 'explicit close', 'PG exit callback',
             'disabled prewarm stays closed', 'reenable and exact bytes', 'open failure no lock recursion',
             'four-backend aggregate rate', 'no expired permits burst after SIGSTOP/SIGCONT',
-            'shared limiter cancel', 'successor limiter after cancellation'],
+            'shared limiter cancel', 'successor limiter after cancellation',
+            'original worker sparse partition and cached pages', 'worker failure is not success',
+            'partial registration cleanup', 'SQL cancellation propagates original SQLSTATE',
+            'successor task after cancellation', 'FATAL owner cleanup',
+            'ERROR before/after DSM allocation and task publication', 'ERROR after original registration',
+            'no retained parent DSM VMA after recoverable ERROR',
+            'unknown worker exit retains original task', 'retained task resets only with new boot'],
             'scope':'native PG component; no Pageserver, Guest, normal or Host qualification'}
         (root/f'evidence/{native.name}-pg{major}.json').write_text(json.dumps(result, indent=2)+'\n')
         print(json.dumps(result), flush=True)
@@ -209,7 +345,7 @@ def run(root, native, major):
                 session.close()
         if started:
             subprocess.run([*as_user, str(pg/'bin/pg_ctl'), '-D', str(data), '-m', 'fast',
-                            '-w', '-t', '15', 'stop'], env=environment, check=True)
+                            '-w', '-t', '60', 'stop'], env=environment, check=True)
 
 
 if __name__ == '__main__':
