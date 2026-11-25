@@ -33,5 +33,17 @@ int main(void)
     next = 0;
     assert(lfc_prewarm_reserve_slot(1, UINT64_MAX, 8192, &next, &dispatch));
     assert(next == 2);
+    /* 同时等待的多个 Worker 不预占未来时隙。全部暂停后恢复，也只给
+     * 当前竞争者一张许可，其他人重新等待，不兑现一批过期预约。 */
+    next = 0;
+    assert(lfc_prewarm_try_slot(10, 1048576, 8192, &next, &dispatch) == LFC_PREWARM_SLOT_READY);
+    for (int worker = 0; worker < 8; worker++)
+    {
+        assert(lfc_prewarm_try_slot(11, 1048576, 8192, &next, &dispatch) == LFC_PREWARM_SLOT_WAIT);
+        assert(next == 7823 && dispatch == next);
+    }
+    assert(lfc_prewarm_try_slot(1000000, 1048576, 8192, &next, &dispatch) == LFC_PREWARM_SLOT_READY);
+    assert(next == 1007813);
+    assert(lfc_prewarm_try_slot(1000000, 1048576, 8192, &next, &dispatch) == LFC_PREWARM_SLOT_WAIT);
     return 0;
 }

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -18,14 +19,20 @@ class Session:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def query(self, sql):
+        self.send(sql)
+        return self.result()
+
+    def send(self, sql):
         self.sequence += 1
-        sentinel = 'component_end_' + str(self.sequence)
-        self.process.stdin.write(sql + ';\n\\echo ' + sentinel + '\n')
+        self.sentinel = 'component_end_' + str(self.sequence)
+        self.process.stdin.write(sql + ';\n\\echo ' + self.sentinel + '\n')
         self.process.stdin.flush()
+
+    def result(self):
         output = []
         for line in self.process.stdout:
             line = line.strip()
-            if line == sentinel:
+            if line == self.sentinel:
                 return output
             if line:
                 output.append(line)
@@ -95,7 +102,11 @@ def run(root, native, major):
                                           ('lfc_test_close', '', 'void'),
                                           ('lfc_test_limit', 'integer', 'void'),
                                           ('lfc_test_disabled_prewarm', '', 'void'),
-                                          ('lfc_test_open_failure', '', 'boolean')]:
+                                          ('lfc_test_open_failure', '', 'boolean'),
+                                          ('lfc_test_gate_begin', 'integer', 'void'),
+                                          ('lfc_test_grants', 'integer', 'integer'),
+                                          ('lfc_test_gate_cancel', '', 'void'),
+                                          ('lfc_test_gate_samples', '', 'jsonb')]:
             controller.query(f"CREATE FUNCTION {name}({arguments}) RETURNS {returns} "
                              f"AS '{module}','{name}' LANGUAGE C STRICT")
         controller.query(f"CREATE FUNCTION lfc_state() RETURNS jsonb AS '{module}',"
@@ -142,12 +153,55 @@ def run(root, native, major):
         # 原锁内的 open 失败必须返回并禁用缓存，不能重复申请同一把锁挂住。
         assert controller.query('SELECT lfc_test_open_failure()') == ['f']
         assert controller.state()['enabled'] is False
+        workers = [Session(pg/'bin/psql', socket, port) for _ in range(4)]
+        sessions.extend(workers)
+        pids = [int(worker.query('SELECT pg_backend_pid()')[0]) for worker in workers]
+        controller.query('SELECT lfc_test_gate_begin(256)')
+        for worker in workers:
+            worker.send('SELECT lfc_test_grants(8)')
+        time.sleep(0.01)
+        stopped = []
+        try:
+            for pid in pids:
+                os.kill(pid, signal.SIGSTOP)
+                stopped.append(pid)
+            time.sleep(0.3)
+        finally:
+            for pid in stopped:
+                os.kill(pid, signal.SIGCONT)
+        for worker in workers:
+            assert worker.result() == ['8']
+        stamps = sorted(json.loads(controller.query('SELECT lfc_test_gate_samples()')[0]))
+        assert len(stamps) == 32
+        # 聚合限速与暂停恢复：四个后端不能各领完整速率，也不能一起兑现
+        # 已过期的未来许可。给单次进程调度抖动保留一页观察容差。
+        assert stamps[-1] - stamps[0] >= 31 * 31250 - 2000
+        assert max(sum(begin <= value < begin + 20000 for value in stamps)
+                   for begin in stamps) <= 2
+        controller.query('SELECT lfc_test_gate_begin(8)')
+        for worker in workers:
+            worker.send('SELECT lfc_test_grants(100)')
+        time.sleep(0.05)
+        cancel_at = time.monotonic()
+        controller.query('SELECT lfc_test_gate_cancel()')
+        for worker in workers:
+            assert int(worker.result()[0]) < 100
+        assert time.monotonic() - cancel_at < 0.8
+        controller.query('SELECT lfc_test_gate_begin(512)')
+        for worker in workers:
+            worker.send('SELECT lfc_test_grants(2)')
+        for worker in workers:
+            assert worker.result() == ['2']
+        assert len(json.loads(controller.query('SELECT lfc_test_gate_samples()')[0])) == 8
+        controller.query('SELECT lfc_test_gate_cancel()')
         result = {'major':major, 'status':'PASS', 'checks':[
             'real cross-backend write/read', 'nonzero shrink', 'old inode retained after unlink',
             'no false drain from new empty file', 'explicit close', 'PG exit callback',
-            'disabled prewarm stays closed', 'reenable and exact bytes', 'open failure no lock recursion'],
+            'disabled prewarm stays closed', 'reenable and exact bytes', 'open failure no lock recursion',
+            'four-backend aggregate rate', 'no expired permits burst after SIGSTOP/SIGCONT',
+            'shared limiter cancel', 'successor limiter after cancellation'],
             'scope':'native PG component; no Pageserver, Guest, normal or Host qualification'}
-        (root/f'evidence/lfc-native-{major}.json').write_text(json.dumps(result, indent=2)+'\n')
+        (root/f'evidence/{native.name}-pg{major}.json').write_text(json.dumps(result, indent=2)+'\n')
         print(json.dumps(result), flush=True)
     finally:
         for session in reversed(sessions):

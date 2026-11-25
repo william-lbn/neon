@@ -1143,35 +1143,36 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 	LWLockRelease(lfc_lock);
 }
 
-/* 保留时隙时短暂持原锁，网络请求和等待均在锁外；取消最长等待 50ms 后复核。 */
+/* 请求许可短暂持原锁，网络和等待均在锁外；取消最长等待 50ms 后复核。
+ * 不预发未来许可：暂停/调度延迟后，每个等待者重新竞争，避免追赶突发。 */
 static bool
 lfc_prewarm_throttle(void)
 {
 	instr_time now;
 	uint64 now_us, dispatch_us;
-	bool valid;
+	LfcPrewarmSlotResult slot;
 
-	INSTR_TIME_SET_CURRENT(now);
-	now_us = (uint64) INSTR_TIME_GET_MICROSEC(now);
-	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
-	valid = !lfc_ctl->prewarm_canceled && lfc_ctl->prewarm_active &&
-		lfc_prewarm_reserve_slot(now_us, lfc_ctl->prewarm_rate_bytes, BLCKSZ,
-								 &lfc_ctl->prewarm_next_request_us, &dispatch_us);
-	if (!valid)
-		lfc_ctl->prewarm_canceled = true;
-	LWLockRelease(lfc_lock);
-	if (!valid)
-		return false;
 	for (;;)
 	{
 		CHECK_FOR_INTERRUPTS();
-		if (lfc_ctl->prewarm_canceled)
+		ResetLatch(MyLatch);
+		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+		if (lfc_ctl->prewarm_canceled || !lfc_ctl->prewarm_active)
+		{
+			LWLockRelease(lfc_lock);
 			return false;
+		}
 		INSTR_TIME_SET_CURRENT(now);
 		now_us = (uint64) INSTR_TIME_GET_MICROSEC(now);
-		if (now_us >= dispatch_us)
+		slot = lfc_prewarm_try_slot(now_us, lfc_ctl->prewarm_rate_bytes, BLCKSZ,
+									 &lfc_ctl->prewarm_next_request_us, &dispatch_us);
+		if (slot == LFC_PREWARM_SLOT_INVALID)
+			lfc_ctl->prewarm_canceled = true;
+		LWLockRelease(lfc_lock);
+		if (slot == LFC_PREWARM_SLOT_INVALID)
+			return false;
+		if (slot == LFC_PREWARM_SLOT_READY)
 			return true;
-		ResetLatch(MyLatch);
 		WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 				  (long) Min((dispatch_us - now_us) / 1000 + 1, (uint64) 50),
 				  PG_WAIT_EXTENSION);

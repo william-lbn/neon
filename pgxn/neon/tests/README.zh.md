@@ -30,3 +30,5 @@ python3 -B pgxn/neon/tests/lfc_pg_component.py /path/to/build-root /tmp/new-lfc-
 驱动从实际 `pg_config` 取得编译参数，复制指定 PG 安装到新测试根，以 nobody 启动 Unix socket 专用实例；不使用 TCP 端口监听。覆盖真实写读、非零缩小、关闭后的旧 inode 与跨后端 fd、显式/退出清理、重开、禁止关闭后预热重开，以及原排他锁内 open 失败。这里通过测试入口调用原 assign hook，不声称验证完整配置传播或 Pageserver/Guest 链。
 
 测试输出包含准确范围。`descriptor_drain.status=drained` 只说明本 boot 内计数覆盖的 LFC 描述符均退出；顶层 `release_proven` 和 `release_authorized` 仍为 false。父 normal/Host 预算必须等独立完整结算证明。
+
+同一组件驱动还用四个真实 PG 后端共同调用原限速函数，覆盖聚合许可速率、SIGSTOP/SIGCONT 后不集中兑现旧时隙、取消后迅速退出及后继请求。该部分不运行 Pageserver 或完整预热管理器，不把请求许可速率写成网络层绝对带宽。

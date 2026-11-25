@@ -17,6 +17,13 @@ uint32 WAIT_EVENT_NEON_LFC_WRITE = PG_WAIT_EXTENSION;
 static shmem_request_hook_type previous_request;
 static shmem_startup_hook_type previous_startup;
 
+typedef struct ProbeGrants
+{
+    uint32 count;
+    uint64 timestamps[1024];
+} ProbeGrants;
+static ProbeGrants *probe_grants;
+
 void
 communicator_prefetch_register_bufferv(BufferTag tag, neon_request_lsns *lsns,
                                      BlockNumber nblocks, const bits8 *mask)
@@ -47,15 +54,20 @@ request_shmem(void)
     if (previous_request)
         previous_request();
     LfcShmemRequest();
+    RequestAddinShmemSpace(sizeof(ProbeGrants));
 }
 
 static void
 startup_shmem(void)
 {
+    bool found;
     if (previous_startup)
         previous_startup();
     LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
     LfcShmemInit();
+    probe_grants = ShmemInitStruct("isolated LFC grant samples", sizeof(ProbeGrants), &found);
+    if (!found)
+        memset(probe_grants, 0, sizeof(ProbeGrants));
     LWLockRelease(AddinShmemInitLock);
 }
 
@@ -143,4 +155,76 @@ lfc_test_open_failure(PG_FUNCTION_ARGS)
     opened = lfc_ensure_opened();
     LWLockRelease(lfc_lock);
     PG_RETURN_BOOL(opened);
+}
+
+/* 以下只驱动真实 throttle/原锁，不模拟 Pageserver 或完整预热管理器。 */
+PG_FUNCTION_INFO_V1(lfc_test_gate_begin);
+Datum
+lfc_test_gate_begin(PG_FUNCTION_ARGS)
+{
+    int rate_kb = PG_GETARG_INT32(0);
+    if (rate_kb < 0 || rate_kb > 1048576)
+        elog(ERROR, "invalid component request rate");
+    LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+    probe_grants->count = 0;
+    lfc_ctl->prewarm_active = true;
+    lfc_ctl->prewarm_canceled = false;
+    lfc_ctl->prewarm_next_request_us = 0;
+    lfc_ctl->prewarm_rate_bytes = (uint64) rate_kb * 1024;
+    LWLockRelease(lfc_lock);
+    PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_grants);
+Datum
+lfc_test_grants(PG_FUNCTION_ARGS)
+{
+    int count = PG_GETARG_INT32(0);
+    int granted = 0;
+    if (count < 0 || count > 128)
+        elog(ERROR, "invalid component grant count");
+    for (int i = 0; i < count; i++)
+    {
+        instr_time now;
+        if (!lfc_prewarm_throttle())
+            break;
+        LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+        if (probe_grants->count == lengthof(probe_grants->timestamps))
+        {
+            LWLockRelease(lfc_lock);
+            elog(ERROR, "bounded component samples exhausted");
+        }
+        INSTR_TIME_SET_CURRENT(now);
+        probe_grants->timestamps[probe_grants->count++] = (uint64) INSTR_TIME_GET_MICROSEC(now);
+        LWLockRelease(lfc_lock);
+        granted++;
+    }
+    PG_RETURN_INT32(granted);
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_gate_cancel);
+Datum
+lfc_test_gate_cancel(PG_FUNCTION_ARGS)
+{
+    LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+    lfc_ctl->prewarm_canceled = true;
+    LWLockRelease(lfc_lock);
+    PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_gate_samples);
+Datum
+lfc_test_gate_samples(PG_FUNCTION_ARGS)
+{
+    ProbeGrants samples;
+    StringInfoData result;
+    LWLockAcquire(lfc_lock, LW_SHARED);
+    samples = *probe_grants;
+    LWLockRelease(lfc_lock);
+    initStringInfo(&result);
+    appendStringInfoChar(&result, '[');
+    for (uint32 i = 0; i < samples.count; i++)
+        appendStringInfo(&result, "%s" UINT64_FORMAT, i == 0 ? "" : ",", samples.timestamps[i]);
+    appendStringInfoChar(&result, ']');
+    return DirectFunctionCall1(jsonb_in, CStringGetDatum(result.data));
 }
