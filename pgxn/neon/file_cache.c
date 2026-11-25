@@ -58,6 +58,7 @@
 #include "hll.h"
 #include "bitmap.h"
 #include "file_cache.h"
+#include "lfc_prewarm_rate.h"
 #include "neon.h"
 #include "neon_lwlsncache.h"
 #include "neon_perf_counters.h"
@@ -270,6 +271,8 @@ typedef struct FileCacheControl
 	size_t n_prewarm_entries;
 	size_t total_prewarm_pages;
 	size_t prewarm_batch;
+	uint64 prewarm_rate_bytes;
+	uint64 prewarm_next_request_us;
 	bool   prewarm_active;
 	bool   prewarm_canceled;
 	dsm_handle prewarm_lfc_state_handle;
@@ -287,6 +290,7 @@ static int	lfc_max_size;
 static int	lfc_size_limit;
 static int	lfc_prewarm_limit;
 static int	lfc_prewarm_batch;
+static int	lfc_prewarm_rate_kb;
 static int	lfc_chunk_size_log = MAX_BLOCKS_PER_CHUNK_LOG;
 static int	lfc_blocks_per_chunk = MAX_BLOCKS_PER_CHUNK;
 static char *lfc_path;
@@ -812,6 +816,14 @@ lfc_init(void)
 							NULL,
 							NULL,
 							NULL);
+
+	/* 整个任务共用一份额度，SIGHUP 只改变下一次任务，不改已接受任务。 */
+	DefineCustomIntVariable("neon.file_cache_prewarm_rate_limit",
+							"Maximum aggregate LFC prewarm request rate in KiB/s (0 is unlimited)",
+							NULL,
+							&lfc_prewarm_rate_kb,
+							0, 0, INT_MAX,
+							PGC_SIGHUP, 0, NULL, NULL, NULL);
 }
 
 /*
@@ -1005,6 +1017,8 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 	lfc_ctl->prewarm_active = true;
 	lfc_ctl->prewarm_canceled = false;
 	lfc_ctl->prewarm_batch = prewarm_batch;
+	lfc_ctl->prewarm_rate_bytes = (uint64) lfc_prewarm_rate_kb * 1024;
+	lfc_ctl->prewarm_next_request_us = 0;
 	lfc_ctl->total_prewarm_pages = selected_pages;
 	lfc_ctl->prewarm_lfc_state_handle = dsm_segment_handle(seg);
 	memset(lfc_ctl->prewarm_workers, 0, n_workers*sizeof(PrewarmWorkerState));
@@ -1088,6 +1102,41 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 	LWLockRelease(lfc_lock);
 }
 
+/* 保留时隙时短暂持原锁，网络请求和等待均在锁外；取消最长等待 50ms 后复核。 */
+static bool
+lfc_prewarm_throttle(void)
+{
+	instr_time now;
+	uint64 now_us, dispatch_us;
+	bool valid;
+
+	INSTR_TIME_SET_CURRENT(now);
+	now_us = (uint64) INSTR_TIME_GET_MICROSEC(now);
+	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+	valid = !lfc_ctl->prewarm_canceled && lfc_ctl->prewarm_active &&
+		lfc_prewarm_reserve_slot(now_us, lfc_ctl->prewarm_rate_bytes, BLCKSZ,
+								 &lfc_ctl->prewarm_next_request_us, &dispatch_us);
+	if (!valid)
+		lfc_ctl->prewarm_canceled = true;
+	LWLockRelease(lfc_lock);
+	if (!valid)
+		return false;
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (lfc_ctl->prewarm_canceled)
+			return false;
+		INSTR_TIME_SET_CURRENT(now);
+		now_us = (uint64) INSTR_TIME_GET_MICROSEC(now);
+		if (now_us >= dispatch_us)
+			return true;
+		ResetLatch(MyLatch);
+		WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+				  (long) Min((dispatch_us - now_us) / 1000 + 1, (uint64) 50),
+				  PG_WAIT_EXTENSION);
+	}
+}
+
 void
 lfc_prewarm_main(Datum main_arg)
 {
@@ -1150,6 +1199,8 @@ lfc_prewarm_main(Datum main_arg)
 
 					if (!lfc_cache_contains(BufTagGetNRelFileInfo(tag), tag.forkNum, tag.blockNum))
 					{
+						if (!lfc_prewarm_throttle())
+							break;
 						(void)communicator_prefetch_register_bufferv(tag, NULL, 1, NULL);
 						n_sent += 1;
 					}
