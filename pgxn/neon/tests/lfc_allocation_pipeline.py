@@ -4,7 +4,7 @@ import json,os,shlex,shutil,subprocess,sys,time
 from lfc_pg_component import Session
 from lfc_task_component import quote
 
-def run(root, fixture, test_binary, major):
+def run(root, fixture, test_binary, major, evidence):
     source=Path(__file__).resolve().parent.parent
     installed=Path(os.environ[f'NEON_TEST_PG_PREFIX_{major}']).resolve()
     pg=fixture/f'pg{major}'
@@ -34,6 +34,7 @@ def run(root, fixture, test_binary, major):
          ('neon_dsg_request_resize','text'),('neon_dsg_resize_status','text'),
          ('neon_dsg_cancel_resize','text'),('neon_dsg_fence_issuer','text')]:
         baseline+=f"CREATE FUNCTION {name}({arguments}) RETURNS jsonb AS '$libdir/neon','{name}' LANGUAGE C VOLATILE PARALLEL UNSAFE;\nREVOKE ALL ON FUNCTION {name}({arguments}) FROM PUBLIC;\n"
+    baseline+="CREATE FUNCTION neon_dsg_shared_cost() RETURNS jsonb AS '$libdir/neon','neon_dsg_shared_cost' LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE; REVOKE ALL ON FUNCTION neon_dsg_shared_cost() FROM PUBLIC;\n"
     (extension/'neon--1.20.sql').write_text(baseline)
     (extension/'neon--1.20--1.21.sql').write_bytes((source/'neon--1.20--1.21.sql').read_bytes())
     socket=fixture/f'socket{major}';socket.mkdir()
@@ -55,13 +56,13 @@ def run(root, fixture, test_binary, major):
         started=True
         session=Session(pg/'bin/psql',socket,port)
         session.query("CREATE SCHEMA neon; CREATE EXTENSION neon SCHEMA neon VERSION '1.20'; ALTER EXTENSION neon UPDATE TO '1.21'")
-        ready=root/f'checks-r03-pipeline/{fixture.name}-ready-pg{major}.json'
-        done=root/f'checks-r03-pipeline/{fixture.name}-done-pg{major}.txt'
-        configuration=root/f'checks-r03-pipeline/{fixture.name}-config-pg{major}.json'
+        ready=evidence/f'{fixture.name}-ready-pg{major}.json'
+        done=evidence/f'{fixture.name}-done-pg{major}.txt'
+        configuration=evidence/f'{fixture.name}-config-pg{major}.json'
         configuration.write_text(json.dumps({'socket':str(socket),'port':port,'major':str(major),'ready':str(ready),'done':str(done)}))
         configuration.chmod(0o600)
         server_env=dict(env,NEON_DSG_LFC_PIPELINE=str(configuration))
-        with (root/f'checks-r03-pipeline/rust-server-pg{major}.log').open('w') as server_log:
+        with (evidence/f'rust-server-pg{major}.log').open('w') as server_log:
             server=subprocess.Popen([str(test_binary),'--ignored','--exact',
                'http::routes::dsg::cache_allocation_pipeline::native_go_http_sql_pipeline_server','--nocapture'],
                cwd=source.parents[1],env=server_env,stdout=server_log,stderr=subprocess.STDOUT)
@@ -71,7 +72,7 @@ def run(root, fixture, test_binary, major):
                 assert time.monotonic()<deadline,'production Rust fixture readiness timeout'
                 time.sleep(.05)
             go_env=dict(env,NEON_DSG_LFC_PIPELINE_READY=str(ready),NEON_DSG_LFC_PIPELINE_DONE=str(done))
-            with (root/f'checks-r03-pipeline/go-client-pg{major}.log').open('w') as log:
+            with (evidence/f'go-client-pg{major}.log').open('w') as log:
                 subprocess.run([os.environ.get('NEON_TEST_GO','go'),'test','-count=1','-timeout=120s',
                      './pkg/dsga/compute','-run','^TestNativeGoRustSQLLFCAllocation$','-v'],cwd=root/'autoscaling',
                      env=go_env,stdout=log,stderr=subprocess.STDOUT,check=True)
@@ -79,9 +80,9 @@ def run(root, fixture, test_binary, major):
         assert done.read_text()=='PASS\n'
         result={'major':major,'status':'PASS','chain':['production Go Client','TLS verification transport bridge',
             'production Rust Router and JWT authorization','original DsgSqlClient execution/observer','actual native SQL C'],
-            'high_uint64_full_intent':'PASS','canonical_pg_context_sha256':'PASS','same_parent_ordinals_and_replay':'PASS',
+            'provider_cost_api1_actual_sql_snapshot_unknowns':'PASS','high_uint64_full_intent':'PASS','canonical_pg_context_sha256':'PASS','same_parent_ordinals_and_replay':'PASS',
             'scope':'isolated native transport; no Root physical release, Pageserver, full product catalog or cluster qualification'}
-        (root/f'checks-r03-pipeline/result-pg{major}.json').write_text(json.dumps(result,indent=2)+'\n')
+        (evidence/f'result-pg{major}.json').write_text(json.dumps(result,indent=2)+'\n')
         print(json.dumps(result),flush=True)
     finally:
         if server is not None and server.poll() is None:
@@ -96,4 +97,5 @@ if __name__=='__main__':
     assert fixture.name.startswith('dsga403-b2-pipeline-') and not fixture.exists()
     fixture.mkdir(mode=0o755)
     fixture.chmod(0o755)
-    for major in (17,18):run(root,fixture,test_binary,major)
+    evidence=Path(sys.argv[4]).resolve();assert not evidence.exists();evidence.mkdir(mode=0o700)
+    for major in (17,18):run(root,fixture,test_binary,major,evidence)
