@@ -126,6 +126,12 @@ static page_server_api probe_api = {probe_send, probe_receive, probe_try_receive
 static void
 probe_comm_init(void)
 {
+    /* 新受管fixture才注册准确生产GUC/assign路径；旧8槽夹具保留。 */
+    if (getenv("NEON_DSGA_PREWARM_ENVELOPE_V1") != NULL)
+        DefineCustomIntVariable("neon.readahead_buffer_size", "isolated managed original slots", NULL,
+            &readahead_buffer_size, 128, 16, 1024, PGC_USERSET, 0, NULL,
+            (GucIntAssignHook) readahead_buffer_resize, NULL);
+
     page_server = &probe_api;
     readahead_getpage_pull_timeout_ms = 0;
     pg_init_communicator();

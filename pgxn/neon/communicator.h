@@ -23,6 +23,8 @@ extern void pg_init_communicator(void);
 
 /* initialization at backend startup */
 extern void communicator_init(void);
+extern bool communicator_prewarm_cost(uint32 slots, uint64 *bytes);
+extern void communicator_prepare_prewarm(uint32 slots);
 
 extern bool communicator_exists(NRelFileInfo rinfo, ForkNumber forkNum,
 								neon_request_lsns *request_lsns);

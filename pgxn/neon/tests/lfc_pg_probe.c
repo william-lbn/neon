@@ -14,6 +14,7 @@ static void probe_comm_injection(const char *name);
 #undef NEON_INJECTION_POINT
 #define NEON_INJECTION_POINT(name) probe_prewarm_injection(name)
 #include "../file_cache.c"
+#include "../dsg_control.h"
 #include "catalog/pg_tablespace_d.h"
 #include "lfc_task_auth_probe.c"
 
@@ -44,6 +45,8 @@ typedef struct ProbeGrants
     uint32 network_requests;
     pid_t network_worker;
     int error_stage;
+    int allocation_fault;
+    pid_t allocation_worker;
     int access_stage;
     int access_action;
     pid_t access_worker;
@@ -67,6 +70,26 @@ probe_prewarm_injection(const char *name)
                                   "neon-lfc-after-write-io"};
     int access_stage, action;
     bool held = LWLockHeldByMe(lfc_lock);
+    if (strcmp(name, "neon-lfc-allocation-after-publish") == 0)
+    {
+        int fault;
+        Assert(!held);
+        LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+        probe_grants->allocation_worker = MyProcPid;
+        fault = probe_grants->allocation_fault;
+        LWLockRelease(lfc_lock);
+        if (fault == 1)
+            elog(ERROR, "isolated original LFC allocation error after publication");
+        while (fault == 2)
+        {
+            CHECK_FOR_INTERRUPTS();
+            WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
+            ResetLatch(MyLatch);
+            LWLockAcquire(lfc_lock, LW_SHARED);
+            fault = probe_grants->allocation_fault;
+            LWLockRelease(lfc_lock);
+        }
+    }
 #ifdef NEON_LFC_REAL_COMMUNICATOR
     probe_comm_injection(name);
 #endif
@@ -163,6 +186,8 @@ lfc_test_error_stage(PG_FUNCTION_ARGS)
 
 #ifndef NEON_LFC_REAL_COMMUNICATOR
 void communicator_init(void) { }
+bool communicator_prewarm_cost(uint32 slots, uint64 *bytes) { return false; }
+void communicator_prepare_prewarm(uint32 slots) { elog(ERROR,"test stub has no real communicator budget"); }
 
 void
 communicator_prefetch_register_bufferv(BufferTag tag, neon_request_lsns *lsns,
@@ -326,6 +351,7 @@ void _PG_init(void);
 void
 _PG_init(void)
 {
+    pg_init_dsg_control();
     probe_previous_interrupts = ProcessInterruptsCallback;
     ProcessInterruptsCallback = probe_interrupts;
     lfc_init();
@@ -545,3 +571,30 @@ lfc_test_gate_samples(PG_FUNCTION_ARGS)
 #ifdef NEON_LFC_REAL_COMMUNICATOR
 #include "lfc_comm_transport.c"
 #endif
+
+
+PG_FUNCTION_INFO_V1(lfc_test_allocation_fault);
+Datum
+lfc_test_allocation_fault(PG_FUNCTION_ARGS)
+{
+    int fault = PG_GETARG_INT32(0);
+    if (fault < 0 || fault > 2)
+        elog(ERROR, "invalid isolated allocation fault");
+    LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+    probe_grants->allocation_fault = fault;
+    if (fault != 0)
+        probe_grants->allocation_worker = 0;
+    LWLockRelease(lfc_lock);
+    PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_allocation_worker);
+Datum
+lfc_test_allocation_worker(PG_FUNCTION_ARGS)
+{
+    pid_t worker;
+    LWLockAcquire(lfc_lock, LW_SHARED);
+    worker = probe_grants->allocation_worker;
+    LWLockRelease(lfc_lock);
+    PG_RETURN_INT32(worker);
+}

@@ -58,7 +58,7 @@ class Session:
 
 def run(root, native, major):
     source = Path(__file__).resolve().parent.parent
-    original = root/f'headers-pg{major}'
+    original = Path(os.environ[f'NEON_TEST_PG_PREFIX_{major}']).resolve()
     pg = native/f'pg{major}'
     assert not pg.exists(), 'do not overwrite an existing isolated fixture'
     shutil.copytree(original, pg)
@@ -73,7 +73,7 @@ def run(root, native, major):
               '-I'+str(original/'include/postgresql/server'), '-I'+str(original/'include'),
               '-I'+str(source)]
     objects = []
-    for name in ['tests/lfc_pg_probe.c', 'hll.c', 'neon_utils.c']:
+    for name in ['tests/lfc_pg_probe.c', 'hll.c', 'neon_utils.c', 'dsg_control.c']:
         obj = build/(Path(name).stem+'.o')
         subprocess.run(['cc', *flags, '-c', str(source/name), '-o', str(obj)], check=True)
         objects.append(str(obj))
@@ -82,9 +82,10 @@ def run(root, native, major):
     data = native/f'data{major}'
     socket = native/f'socket{major}'
     socket.mkdir(mode=0o700)
-    subprocess.run(['chown', '-R', '65534:65534', str(pg), str(socket)], check=True)
+    if os.geteuid() == 0:
+        subprocess.run(['chown', '-R', '65534:65534', str(pg), str(socket)], check=True)
     environment = {k: v for k, v in os.environ.items() if not k.startswith('NEON_DSG')}
-    as_user = ['runuser', '--user', 'nobody', '--']
+    as_user = ['runuser', '--user', 'nobody', '--'] if os.geteuid() == 0 else []
     subprocess.run([*as_user, str(pg/'bin/initdb'), '-D', str(data), '-A', 'trust',
                     '-U', 'dsga_unit', '--no-sync'], env=environment, check=True)
     port = 38000 + major
@@ -388,6 +389,7 @@ if __name__ == '__main__':
     assert native != root and not native.exists(), 'use a new dedicated fixture root'
     native.mkdir(mode=0o755)
     # nobody 只拥有本测试专用根，不能访问构建/发行任务的其他工作树。
-    subprocess.run(['chown', '65534:65534', str(native)], check=True)
+    if os.geteuid() == 0:
+        subprocess.run(['chown', '65534:65534', str(native)], check=True)
     for major in [17, 18]:
         run(root, native, major)

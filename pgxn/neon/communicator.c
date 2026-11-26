@@ -67,6 +67,10 @@
 #include "replication/walsender.h"
 #include "storage/ipc.h"
 #include "utils/timeout.h"
+#include "utils/guc.h"
+#if PG_VERSION_NUM >= 170000
+#include "utils/injection_point.h"
+#endif
 
 #include "bitmap.h"
 #include "communicator.h"
@@ -267,6 +271,43 @@ typedef struct PrefetchState
 } PrefetchState;
 
 static PrefetchState *MyPState;
+static uint32 prewarm_frozen_slots;
+
+/* 实际类型和所用PG allocator几何的保守C增量；限定16..1024的原GUC。
+ * 新worker禁止resize，因此不会重叠持有两份PrefetchState；hash覆盖自动grow
+ * 的旧/新表，Slab按最保守每live页一个17*block计，含当前接收页和空闲block。
+ * 不将malloc/PG/libpq/进程栈基线伪装成这里的动态payload，原P0必须另覆盖。 */
+bool
+communicator_prewarm_cost(uint32 slots, uint64 *bytes)
+{
+    uint64 state, hash, slab, total;
+    if (bytes == NULL || slots < 16 || slots > 1024)
+        return false;
+    state = offsetof(PrefetchState, prf_buffer) + (uint64) sizeof(PrefetchRequest) * slots;
+    hash = 2 * sizeof(prfh_hash) + 3 * prfh_compute_size((uint64) slots * 4) * sizeof(PrfHashEntry);
+    slab = ((uint64) slots + 2) * (17 * (uint64) SLAB_DEFAULT_BLOCK_SIZE);
+    total = state + hash + slab + 3 * (uint64) ALLOCSET_DEFAULT_MAXSIZE;
+    if (total < state || total > PG_UINT64_MAX - (64 << 10) + 1)
+        return false;
+    *bytes = (total + (64 << 10) - 1) & ~((uint64) (64 << 10) - 1);
+    return true;
+}
+
+void
+communicator_prepare_prewarm(uint32 slots)
+{
+    char value[32];
+    uint64 cost;
+    if (!AmPrewarmWorker || MyPState != NULL || prewarm_frozen_slots != 0 ||
+        !communicator_prewarm_cost(slots, &cost))
+        elog(ERROR, "original prewarm communicator must start with a fresh bounded window");
+    snprintf(value, sizeof(value), "%u", slots);
+    SetConfigOption("neon.readahead_buffer_size", value, PGC_SUSET, PGC_S_SESSION);
+    if (MyPState != NULL || readahead_buffer_size != (int) slots)
+        elog(ERROR, "original prewarm GUC window was not applied exactly");
+    prewarm_frozen_slots = slots;
+}
+
 
 #define GetPrfSlotNoCheck(ring_index) ( \
 	&MyPState->prf_buffer[((ring_index) % readahead_buffer_size)] \
@@ -528,9 +569,12 @@ communicator_prefetch_pump_state(void)
 void
 readahead_buffer_resize(int newsize, void *extra)
 {
+
 	uint64		end,
 				nfree = newsize;
 	PrefetchState *newPState;
+	if (prewarm_frozen_slots != 0 && (MyPState != NULL || newsize != (int) prewarm_frozen_slots))
+		elog(ERROR, "original prewarm communicator window is frozen");
 	Size		newprfs_size = offsetof(PrefetchState, prf_buffer) +
 		(sizeof(PrefetchRequest) * newsize);
 
@@ -1598,6 +1642,13 @@ nm_unpack_response(StringInfo s)
 	NeonMessageTag tag = pq_getmsgbyte(s);
 	NeonResponse resp_hdr = {0}; /* make valgrind happy */
 	NeonResponse *resp = NULL;
+
+
+    if (AmPrewarmWorker && prewarm_frozen_slots != 0 &&
+        (tag != T_NeonGetPageResponse || s->len > PS_GETPAGERESPONSE_SIZE))
+    {
+        ereport(ERROR,(errcode(ERRCODE_PROTOCOL_VIOLATION),errmsg("invalid bounded prewarm page response")));
+    }
 
 	resp_hdr.tag = tag;
 	if (neon_protocol_version >= 3)

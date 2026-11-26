@@ -20,7 +20,10 @@ use crate::dsg_admission::{
     DsgAdmissionRequest, DsgAdmissionResponse,
 };
 
-use crate::dsg_cache::{DsgCacheCounters, DsgCacheObservation, DsgDemandSample, DsgLogicalDemandObservation, MAX_CACHE_DATABASES};
+use crate::dsg_cache::{
+    DsgCacheCounters, DsgCacheObservation, DsgDemandSample, DsgLogicalDemandObservation,
+    MAX_CACHE_DATABASES,
+};
 use crate::dsg_control::{
     DsgInstanceIdentity, DsgIssuerFenceRequest, DsgOperationKey, DsgOperationQuery,
     DsgResizeRequest, validate_id,
@@ -30,6 +33,7 @@ use crate::dsg_state::{
     DsgPhase, DsgSharedCostResponse,
 };
 
+use crate::dsg_cache_allocation::{DsgLfcAllocationRequest, DsgLfcAllocationResponse};
 use crate::dsg_connection::DsgConnectionResponse;
 use crate::dsg_dsm::DsgDsmResponse;
 use crate::dsg_prepared::DsgPreparedResponse;
@@ -99,6 +103,7 @@ impl std::error::Error for DsgFenceCallError {
 
 #[derive(Default)]
 struct ExecutionState {
+    lfc_pending: Option<DsgLfcAllocationRequest>,
     pending: Option<DsgResizeRequest>,
     in_flight: bool,
     admission_pending: Option<DsgAdmissionRequest>,
@@ -173,6 +178,21 @@ impl Drop for InFlight<'_> {
             state.in_flight = false;
             if self.resolved {
                 state.pending = None;
+            }
+        }
+    }
+}
+
+struct LfcAllocationFlight<'a> {
+    state: &'a Mutex<ExecutionState>,
+    resolved: bool,
+}
+impl Drop for LfcAllocationFlight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.in_flight = false;
+            if self.resolved {
+                state.lfc_pending = None;
             }
         }
     }
@@ -376,7 +396,7 @@ impl<'a> DsgSqlClient<'a> {
             .lock()
             .map_err(|_| anyhow::anyhow!("DSGA execution fence is poisoned"))?;
         ensure!(
-            state.pending.is_none()
+            (state.pending.is_none() && state.lfc_pending.is_none())
                 && !state.in_flight
                 && state.admission_pending.is_none()
                 && state.admission_close.is_none()
@@ -459,6 +479,168 @@ impl<'a> DsgSqlClient<'a> {
         Ok(response)
     }
 
+    /// 实际原生状态；前后确认原 PG boot，不通过发现改变固定实例。
+    pub async fn lfc_allocation_state(&self) -> Result<DsgLfcAllocationResponse> {
+        self.memory_status().await?;
+        self.formal_function("neon_dsg_lfc_state", 0).await?;
+        let response: DsgLfcAllocationResponse = read_json(
+            &self.observer,
+            &sql(&self.observer_schema, "neon_dsg_lfc_state", false),
+            None,
+            self.response_timeout,
+        )
+        .await?;
+        response.validate_for(&self.instance)?;
+        self.memory_status().await?;
+        Ok(response)
+    }
+
+    pub async fn lfc_allocation_status(
+        &self,
+        request: &DsgLfcAllocationRequest,
+    ) -> Result<DsgLfcAllocationResponse> {
+        request.validate()?;
+        ensure!(
+            request.key.instance == self.instance,
+            "LFC status changed original instance"
+        );
+        self.formal_function("neon_dsg_lfc_allocation_status", 1)
+            .await?;
+        let response: DsgLfcAllocationResponse = self
+            .call(
+                &self.observer,
+                &self.observer_schema,
+                "neon_dsg_lfc_allocation_status",
+                &serde_json::to_string(request)?,
+            )
+            .await?;
+        response.validate_request(request)?;
+        Ok(response)
+    }
+
+    /// 与 resize 共用原 SDK 执行栅栏。future/SQL失败保留原完整LFC意图；查询不清栅栏。
+    pub async fn allocate_lfc(
+        &self,
+        request: &DsgLfcAllocationRequest,
+    ) -> Result<DsgLfcAllocationResponse> {
+        request.validate()?;
+        ensure!(
+            request.key.instance == self.instance,
+            "LFC execution changed original instance"
+        );
+        self.formal_function("neon_dsg_lfc_allocate", 1).await?;
+        let payload = serde_json::to_string(request)?;
+        let execution = self.execution.read().await;
+        let execution = execution
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("DSGA execution session retired"))?;
+        {
+            let mut state = self
+                .execution_state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("DSGA execution fence is poisoned"))?;
+            ensure!(
+                !state.in_flight
+                    && state.pending.is_none()
+                    && !state.admission_in_flight
+                    && state.admission_pending.is_none()
+                    && state.admission_close.is_none()
+                    && state
+                        .lfc_pending
+                        .as_ref()
+                        .is_none_or(|original| original == request),
+                "another original management intent remains unresolved"
+            );
+            state.lfc_pending = Some(request.clone());
+            state.in_flight = true;
+        }
+        let mut flight = LfcAllocationFlight {
+            state: &self.execution_state,
+            resolved: false,
+        };
+        let response: DsgLfcAllocationResponse = self
+            .call(
+                execution,
+                &self.execution_schema,
+                "neon_dsg_lfc_allocate",
+                &payload,
+            )
+            .await?;
+        response.validate_request(request)?;
+        flight.resolved = response.applied_for(request)
+            || matches!(
+                response.disposition.as_str(),
+                "busy" | "rejected" | "deadline_expired"
+            );
+        Ok(response)
+    }
+
+    /// 仅在原执行连接调用只读status，等待该连接之前的SQL完成。不重发setter，
+    /// 新Owner可核旧epoch；Native unknown/not_found不解除本地或外层持有。
+    pub async fn acknowledge_lfc_allocation(
+        &self,
+        request: &DsgLfcAllocationRequest,
+    ) -> Result<DsgLfcAllocationResponse> {
+        request.validate()?;
+        ensure!(
+            request.key.instance == self.instance,
+            "LFC acknowledgement changed original instance"
+        );
+        self.formal_function("neon_dsg_lfc_allocation_status", 1)
+            .await?;
+        let payload = serde_json::to_string(request)?;
+        let execution = self.execution.read().await;
+        let execution = execution
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("DSGA execution session retired"))?;
+        {
+            let mut state = self
+                .execution_state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("DSGA execution fence is poisoned"))?;
+            ensure!(
+                !state.in_flight
+                    && !state.admission_in_flight
+                    && state.pending.is_none()
+                    && state
+                        .lfc_pending
+                        .as_ref()
+                        .is_none_or(|pending| pending == request),
+                "another original execution still needs reconciliation"
+            );
+            state.lfc_pending = Some(request.clone());
+            state.in_flight = true;
+        }
+        let mut flight = LfcAllocationFlight {
+            state: &self.execution_state,
+            resolved: false,
+        };
+        let response: DsgLfcAllocationResponse = self
+            .call(
+                execution,
+                &self.execution_schema,
+                "neon_dsg_lfc_allocation_status",
+                &payload,
+            )
+            .await?;
+        response.validate_request(request)?;
+        flight.resolved = response.applied_for(request);
+        Ok(response)
+    }
+    /// 独立只读原Snapshot，不清PG/LFC/Root任何pending。
+    pub async fn provider_cost(&self) -> Result<crate::dsg_provider::DsgProviderCostResponse> {
+        self.formal_function("neon_dsg_provider_cost", 0).await?;
+        let response: crate::dsg_provider::DsgProviderCostResponse = read_json(
+            &self.observer,
+            &sql(&self.observer_schema, "neon_dsg_provider_cost", false),
+            None,
+            self.response_timeout,
+        )
+        .await?;
+        response.validate_for(&self.instance)?;
+        Ok(response)
+    }
+
     pub async fn cache_observation(&self) -> Result<DsgCacheObservation> {
         self.memory_status().await?;
         let limit = (MAX_CACHE_DATABASES + 1) as i64;
@@ -486,9 +668,16 @@ impl<'a> DsgSqlClient<'a> {
                 ) ORDER BY datid) FROM databases
               ), '[]'::jsonb)
             )::text FROM sampled WHERE current_setting('track_counts')::boolean";
-        let row = timeout(self.response_timeout, self.observer.query_one(sql, &[&limit])).await??;
+        let row = timeout(
+            self.response_timeout,
+            self.observer.query_one(sql, &[&limit]),
+        )
+        .await??;
         let raw: &str = row.try_get(0)?;
-        ensure!(raw.len() <= MAX_RESPONSE_BYTES, "cache observer response too large");
+        ensure!(
+            raw.len() <= MAX_RESPONSE_BYTES,
+            "cache observer response too large"
+        );
         let counters: DsgCacheCounters = serde_json::from_str(raw)?;
         self.memory_status().await?;
         let observation = DsgCacheObservation {
@@ -1121,7 +1310,7 @@ impl<'a> DsgSqlClient<'a> {
         }
         if close.is_none() && original.open {
             ensure!(
-                !state.in_flight && state.pending.is_none(),
+                !state.in_flight && (state.pending.is_none() && state.lfc_pending.is_none()),
                 "admission cannot open across unresolved resize"
             );
         }
@@ -1172,6 +1361,10 @@ impl<'a> DsgSqlClient<'a> {
                 && state.admission_pending.is_none()
                 && state.admission_close.is_none(),
             "another DSGA execution or unknown admission needs reconciliation"
+        );
+        ensure!(
+            state.lfc_pending.is_none(),
+            "original LFC allocation still needs reconciliation"
         );
         if let Some(pending) = &state.pending {
             ensure!(

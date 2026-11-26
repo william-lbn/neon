@@ -85,4 +85,6 @@ lfc_write(NRelFileInfo rinfo, ForkNumber forkNum, BlockNumber blkno,
 	return lfc_writev(rinfo, forkNum, blkno, &buffer, 1);
 }
 
+#include "lfc_prewarm_envelope.h"
+
 #endif							/* FILE_CACHE_H */
