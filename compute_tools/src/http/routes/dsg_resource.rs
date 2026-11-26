@@ -21,6 +21,18 @@ use crate::{compute::ComputeNode, http::JsonResponse};
 
 const SOCKET: &str = "/run/neon-dsga/resource.sock";
 
+// 与Root的MaxNormalQuotaEnvelopeBytes相同；只让原normal信封承载完整
+// PG/LFC/Provider向量，不改变其他资源入口的16KiB上限或重编码签名原文。
+fn request_body_limit(path: &str) -> usize {
+    match path {
+        "/dsg/v1/resource/normal-apply"
+        | "/dsg/v1/resource/normal-observe"
+        | "/dsg/v1/resource/normal-replay-original"
+        | "/dsg/v1/resource/normal-recover" => 64 * 1024,
+        _ => 16 * 1024,
+    }
+}
+
 pub(super) async fn proxy(
     State(compute): State<Arc<ComputeNode>>,
     Extension(claims): Extension<DsgHttpClaims>,
@@ -46,7 +58,7 @@ pub(super) async fn proxy(
     let Some(bearer) = parts.headers.get(AUTHORIZATION).cloned() else {
         return deny(StatusCode::UNAUTHORIZED);
     };
-    let Ok(body) = axum::body::to_bytes(body, 16 * 1024).await else {
+    let Ok(body) = axum::body::to_bytes(body, request_body_limit(parts.uri.path())).await else {
         return deny(StatusCode::BAD_REQUEST);
     };
     if compute_api::dsg_auth::is_array_authority_path(parts.uri.path()) {
@@ -153,6 +165,49 @@ mod tests {
     // 转发保持原字节/原签名，不在Rust根据JSON重新生成恢复选择。
     // 此处UDS peer为夹具；完整Root请求及鉴权由Go生产handler另验。
     async fn check_fixed_forward(route: &'static str) {
+        check_original_forward(
+            route,
+            Bytes::from_static(br#"{"issuer_epoch":"9007199254740993"}"#),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pan_proxy_bounds_and_preserves_complete_large_original() {
+        let route = "/dsg/v1/resource/normal-apply";
+        let mut original = br#"{"issuer_epoch":"9007199254740993","original":""#.to_vec();
+        original.extend(std::iter::repeat_n(b'a', 48 * 1024));
+        original.extend_from_slice(br#""}"#);
+        let body = Bytes::from(original);
+        let read = axum::body::to_bytes(Body::from(body.clone()), request_body_limit(route))
+            .await
+            .unwrap();
+        assert_eq!(read, body);
+        assert!(
+            axum::body::to_bytes(
+                Body::from(body.clone()),
+                request_body_limit("/dsg/v1/resource/apply")
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            axum::body::to_bytes(
+                Body::from(vec![b'x'; 64 * 1024 + 1]),
+                request_body_limit(route)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            request_body_limit("/dsg/v1/resource/normal-apply-extra"),
+            16 * 1024
+        );
+        check_original_forward(route, read).await;
+    }
+
+    async fn check_original_forward(route: &'static str, original: Bytes) {
+        let expected = original.clone();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("guard.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -161,15 +216,13 @@ mod tests {
             hyper::server::conn::http1::Builder::new()
                 .serve_connection(
                     TokioIo::new(stream),
-                    hyper::service::service_fn(
-                        move |r: Request<hyper::body::Incoming>| async move {
+                    hyper::service::service_fn(move |r: Request<hyper::body::Incoming>| {
+                        let expected = expected.clone();
+                        async move {
                             assert_eq!(r.uri(), route);
                             assert_eq!(r.headers()[AUTHORIZATION], "Bearer original-signature");
                             assert!(!r.headers().contains_key("x-issuer-epoch"));
-                            assert_eq!(
-                                r.into_body().collect().await.unwrap().to_bytes(),
-                                r#"{"issuer_epoch":"9007199254740993"}"#
-                            );
+                            assert_eq!(r.into_body().collect().await.unwrap().to_bytes(), expected);
                             Ok::<_, std::convert::Infallible>(
                                 http::Response::builder()
                                     .header(CONTENT_TYPE, "application/json")
@@ -178,8 +231,8 @@ mod tests {
                                     .body(Full::new(Bytes::from_static(b"{}")))
                                     .unwrap(),
                             )
-                        },
-                    ),
+                        }
+                    }),
                 )
                 .await
                 .unwrap();
@@ -189,7 +242,7 @@ mod tests {
             http::Method::POST,
             route,
             http::HeaderValue::from_static("Bearer original-signature"),
-            Bytes::from_static(br#"{"issuer_epoch":"9007199254740993"}"#),
+            original,
         )
         .await
         .unwrap();
