@@ -250,7 +250,17 @@ impl ComputeState {
         }
     }
 
+    /// 配置、刷新、晋升均经此入口替换来源；保留原预热状态直到其退出回执。
+    pub(crate) fn replace_spec(&mut self, pspec: ParsedSpec) {
+        self.lfc_prewarm_token.cancel();
+        self.pspec = Some(pspec);
+    }
+
     pub fn set_status(&mut self, status: ComputeStatus, state_changed: &Condvar) {
+        if status != ComputeStatus::Running {
+            // 发出取消不表示资源已退出，不改成 Cancelled 或允许后继覆盖。
+            self.lfc_prewarm_token.cancel();
+        }
         let prev = self.status;
         info!("Changing compute status from {} to {}", prev, status);
         self.status = status;
@@ -683,7 +693,7 @@ impl ComputeNode {
             if params.lakebase_mode {
                 ComputeNode::set_spec(&params, &mut new_state, pspec);
             } else {
-                new_state.pspec = Some(pspec);
+                new_state.replace_spec(pspec);
             }
         }
 
@@ -1168,7 +1178,9 @@ impl ComputeNode {
 
         if pspec.spec.autoprewarm {
             info!("autoprewarming on startup as requested");
-            self.prewarm_lfc(None);
+            if let Err(error) = self.prewarm_lfc(None) {
+                warn!(%error, "optional startup LFC prewarm was not admitted");
+            }
         }
         if let Some(seconds) = pspec.spec.offload_lfc_interval_seconds {
             self.spawn_lfc_offload_task(Duration::from_secs(seconds.into()));
@@ -2361,8 +2373,7 @@ impl ComputeNode {
 
         let mut state = self.state.lock().expect("state lock poisoned");
         if states_allowing_configuration_refresh.contains(&state.status) {
-            state.status = ComputeStatus::RefreshConfigurationPending;
-            self.state_changed.notify_all();
+            state.set_status(ComputeStatus::RefreshConfigurationPending, &self.state_changed);
             Ok(())
         } else if state.status == ComputeStatus::Init {
             // If the compute is in Init state, we can't refresh the configuration immediately,
@@ -3244,7 +3255,7 @@ LIMIT 100",
     /// Set the compute spec and update related metrics.
     /// This is the central place where pspec is updated.
     pub fn set_spec(params: &ComputeNodeParams, state: &mut ComputeState, pspec: ParsedSpec) {
-        state.pspec = Some(pspec);
+        state.replace_spec(pspec);
         ComputeNode::update_attached_metric(params, state);
         let _ = logger::update_ids(&params.instance_id, &Some(params.compute_id.clone()));
     }

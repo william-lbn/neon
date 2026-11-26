@@ -25,13 +25,16 @@ pub(in crate::http) async fn prewarm(
     compute: Compute,
     OptionalQuery(query): OptionalQuery<PrewarmQuery>,
 ) -> Response {
-    if compute.prewarm_lfc(query.map(|q| q.from_endpoint)) {
-        StatusCode::ACCEPTED.into_response()
-    } else {
-        JsonResponse::error(
+    match compute.prewarm_lfc(query.map(|q| q.from_endpoint)) {
+        Ok(true) => StatusCode::ACCEPTED.into_response(),
+        Ok(false) => JsonResponse::error(
             StatusCode::TOO_MANY_REQUESTS,
             "Multiple requests for prewarm are not allowed",
-        )
+        ),
+        Err(_) => JsonResponse::error(
+            StatusCode::CONFLICT,
+            "Compute is not ready for LFC prewarm",
+        ),
     }
 }
 

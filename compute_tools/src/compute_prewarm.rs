@@ -15,6 +15,9 @@ use tracing::{error, info, warn};
 mod metadata;
 mod task;
 
+#[cfg(test)]
+mod lifecycle_tests;
+
 /// A pair of url and a token to query endpoint storage for LFC prewarm-related tasks
 struct EndpointStoragePair {
     url: String,
@@ -67,6 +70,54 @@ impl EndpointStoragePair {
     }
 }
 
+// 同一状态锁内冻结数据来源与取消令牌。配置替换只能取消原任务，不能
+// 让尚未调度的 future 从新 spec 借 endpoint、tenant/timeline 或存储凭据。
+fn begin_original_prewarm(
+    state: &mut crate::compute::ComputeState,
+    from_endpoint: Option<String>,
+) -> Result<Option<(EndpointStoragePair, CancellationToken)>> {
+    anyhow::ensure!(
+        state.status == compute_api::responses::ComputeStatus::Running,
+        "compute is not running for LFC prewarm"
+    );
+    if matches!(state.lfc_prewarm_state, LfcPrewarmState::Prewarming) {
+        return Ok(None);
+    }
+    let spec = state
+        .pspec
+        .as_ref()
+        .context("original compute spec is missing")?;
+    let source = match EndpointStoragePair::from_spec_and_endpoint(spec, from_endpoint) {
+        Ok(source) => source,
+        Err(error) => {
+            // 保持原自动预热失败后不覆盖 endpoint 清单的行为。
+            state.lfc_prewarm_state = LfcPrewarmState::Failed {
+                error: format!("{error:#}"),
+            };
+            return Err(error);
+        }
+    };
+    let token = CancellationToken::new();
+    state.lfc_prewarm_state = LfcPrewarmState::Prewarming;
+    state.lfc_prewarm_token = token.clone();
+    Ok(Some((source, token)))
+}
+
+// 原 spec 取消与终态发布共用同一 Compute 状态锁。检查后再单独加锁发布
+// 会留下窗口，把旧配置的成功误归给新配置。只归一化已确认退出的成功/跳过；
+// Failed 可能含原 Worker 退出未知，绝不能因发过取消而改成 Cancelled。
+fn finish_original_prewarm(state: &mut crate::compute::ComputeState, result: LfcPrewarmState) {
+    state.lfc_prewarm_state = if state.lfc_prewarm_token.is_cancelled()
+        && matches!(
+            result,
+            LfcPrewarmState::Completed { .. } | LfcPrewarmState::Skipped
+        ) {
+        LfcPrewarmState::Cancelled
+    } else {
+        result
+    };
+}
+
 impl ComputeNode {
     pub async fn lfc_prewarm_state(&self) -> LfcPrewarmState {
         self.state.lock().unwrap().lfc_prewarm_state.clone()
@@ -78,21 +129,16 @@ impl ComputeNode {
 
     /// If there is a prewarm request ongoing, return `false`, `true` otherwise.
     /// Has a failpoint "compute-prewarm"
-    pub fn prewarm_lfc(self: &Arc<Self>, from_endpoint: Option<String>) -> bool {
-        let token = {
-            let state = &mut self.state.lock().unwrap();
-            if matches!(state.lfc_prewarm_state, LfcPrewarmState::Prewarming) {
-                return false;
-            }
-            state.lfc_prewarm_state = LfcPrewarmState::Prewarming;
-            state.lfc_prewarm_token = CancellationToken::new();
-            state.lfc_prewarm_token.clone()
+    pub fn prewarm_lfc(self: &Arc<Self>, from_endpoint: Option<String>) -> Result<bool> {
+        let original = begin_original_prewarm(&mut self.state.lock().unwrap(), from_endpoint)?;
+        let Some((source, token)) = original else {
+            return Ok(false);
         };
         crate::metrics::LFC_PREWARMS.inc();
 
         let this = self.clone();
         spawn(async move {
-            let prewarm_state = match this.prewarm_impl(from_endpoint, token).await {
+            let prewarm_state = match this.prewarm_impl(source, token).await {
                 Ok(state) => state,
                 Err(err) => {
                     crate::metrics::LFC_PREWARM_ERRORS.inc();
@@ -102,9 +148,9 @@ impl ComputeNode {
                 }
             };
 
-            this.state.lock().unwrap().lfc_prewarm_state = prewarm_state;
+            finish_original_prewarm(&mut this.state.lock().unwrap(), prewarm_state);
         });
-        true
+        Ok(true)
     }
 
     /// from_endpoint: None for endpoint managed by this compute_ctl
@@ -116,13 +162,13 @@ impl ComputeNode {
     /// Request LFC state from endpoint storage and load corresponding pages into Postgres.
     async fn prewarm_impl(
         &self,
-        from_endpoint: Option<String>,
+        source: EndpointStoragePair,
         token: CancellationToken,
     ) -> Result<LfcPrewarmState> {
         let EndpointStoragePair {
             url,
             token: storage_token,
-        } = self.endpoint_storage_pair(from_endpoint)?;
+        } = source;
 
         #[cfg(feature = "testing")]
         fail::fail_point!("compute-prewarm", |_| bail!("compute-prewarm failpoint"));
@@ -301,6 +347,12 @@ impl ComputeNode {
             }
         };
         let prewarm_time_ms = now.elapsed().as_millis() as u32;
+        // 原查询与配置取消可以同时就绪。只能在原回执已确认退出后报告取消，
+        // 不能把旧配置的 Completed 发布为新配置的预热结果。
+        if token.is_cancelled() {
+            receipt.require_quiescent()?;
+            return Ok(LfcPrewarmState::Cancelled);
+        }
         let Some((total, prewarmed, skipped)) = receipt.completion()? else {
             return Ok(LfcPrewarmState::Skipped);
         };

@@ -156,7 +156,7 @@ impl ComputeNode {
             if self.params.lakebase_mode {
                 ComputeNode::set_spec(&self.params, &mut state, new_pspec);
             } else {
-                state.pspec = Some(new_pspec);
+                state.replace_spec(new_pspec);
             }
         }
 

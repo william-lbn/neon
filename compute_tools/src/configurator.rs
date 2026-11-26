@@ -159,7 +159,7 @@ fn configurator_main_loop(compute: &Arc<ComputeNode>) {
                         // the compute.state lock again so we need to have the lock guard go out of scope here. We could add a
                         // "locked" variant of compute.reconfigure() that takes the lock guard as an argument to make this cleaner,
                         // but it's not worth forking the codebase too much for this minor point alone right now.
-                        state.pspec = Some(pspec);
+                        state.replace_spec(pspec);
                     }
                     match compute.reconfigure() {
                         Ok(_) => {

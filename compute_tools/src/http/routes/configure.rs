@@ -65,7 +65,7 @@ pub(in crate::http) async fn configure(
         if compute.params.lakebase_mode {
             ComputeNode::set_spec(&compute.params, &mut state, pspec);
         } else {
-            state.pspec = Some(pspec);
+            state.replace_spec(pspec);
         }
 
         state.set_status(ComputeStatus::ConfigurationPending, &compute.state_changed);
