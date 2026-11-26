@@ -37,6 +37,7 @@ extern int communicator_prefetch_lookupv(NRelFileInfo rinfo, ForkNumber forknum,
 										 BlockNumber nblocks, void **buffers, bits8 *mask);
 extern void communicator_prefetch_register_bufferv(BufferTag tag, neon_request_lsns *frlsns,
 												   BlockNumber nblocks, const bits8 *mask);
+/* true 仅表示原有效页面已实际安装到 LFC；错误/断连/未安装均为 false。 */
 extern bool communicator_prefetch_receive(BufferTag tag);
 
 extern int communicator_read_slru_segment(SlruKind kind, int64 segno,

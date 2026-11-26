@@ -10,6 +10,7 @@ import sys
 import time
 from lfc_task_component import run_task_checks, task_receipt, quote
 from lfc_access_component import run_access_checks, run_generation_exhaustion
+from lfc_comm_component import run_comm_checks
 
 
 class Session:
@@ -67,7 +68,7 @@ def run(root, native, major):
     module = native/f'lfc_probe{major}.so'
     for option in ['--cppflags', '--cflags']:
         flags += shlex.split(subprocess.check_output([original/'bin/pg_config', option], text=True))
-    flags += ['-fPIC', '-Werror=implicit-function-declaration',
+    flags += ['-fPIC', '-Werror=implicit-function-declaration', '-DNEON_LFC_REAL_COMMUNICATOR',
               '-DNEON_LFC_PREWARM_LIBRARY="'+str(module)+'"',
               '-I'+str(original/'include/postgresql/server'), '-I'+str(original/'include'),
               '-I'+str(source)]
@@ -118,6 +119,10 @@ def run(root, native, major):
                                           ('lfc_test_gate_cancel', '', 'void'),
                                           ('lfc_test_gate_samples', '', 'jsonb'),
                                           ('lfc_test_network_mode', 'integer', 'void'),
+                                          ('lfc_test_comm_register', 'integer', 'void'),
+                                          ('lfc_test_comm_receive', 'integer', 'boolean'),
+                                          ('lfc_test_comm_fault', 'integer', 'void'),
+                                          ('lfc_test_comm_state', '', 'jsonb'),
                                           ('lfc_test_network_requests', '', 'integer'),
                                           ('lfc_test_network_worker', '', 'integer'),
                                           ('lfc_test_error_stage', 'integer', 'void'),
@@ -313,7 +318,8 @@ def run(root, native, major):
         assert Path(f'/proc/{worker_pid}/exe').resolve() == pg/'bin/postgres'
         try:
             os.kill(worker_pid, signal.SIGSTOP)
-            assert controller.query(f'SELECT pg_cancel_backend({owner_pid})') == ['t']
+            # 真实缓存目标变更由原父执行器取消，不依赖客户端再发送取消。
+            controller.query('SELECT lfc_test_limit(16)')
             assert json.loads(owner.result()[0]) == {'sqlstate':'57014'}
             assert controller.state()['prewarm_active'] is True
             assert controller.query('SELECT active_workers FROM lfc_info()') == ['1']
@@ -344,6 +350,7 @@ def run(root, native, major):
         controller.query('SELECT lfc_test_network_mode(1)')
         assert controller.query('SELECT prewarm_result(2)') == ['00000']
         assert controller.state()['prewarm_active'] is False
+        comm_checks = run_comm_checks(controller, Session, pg, socket, port)
         access_checks += run_generation_exhaustion(controller, Session, pg, socket, port)
         result = {'major':major, 'status':'PASS', 'checks':[
             'PG core HMAC golden vector, actor/boot key binding and malformed tickets',
@@ -358,9 +365,10 @@ def run(root, native, major):
             'successor task after cancellation', 'FATAL owner cleanup',
             'ERROR before/after DSM allocation and task publication', 'ERROR after original registration',
             'no retained parent DSM VMA after recoverable ERROR',
-            'unknown worker exit retains original task', 'retained task resets only with new boot',
+            'cache target change retains original task when worker exit is unknown',
+            'retained task resets only with new boot',
             'retained original ticket cannot be abandoned or superseded',
-            'old boot ticket rejected by actual SQL entry'] + task_checks + access_checks,
+            'old boot ticket rejected by actual SQL entry'] + task_checks + access_checks + comm_checks,
             'scope':'native PG component; no Pageserver, Guest, normal or Host qualification'}
         (root/f'evidence/{native.name}-pg{major}.json').write_text(json.dumps(result, indent=2)+'\n')
         print(json.dumps(result), flush=True)

@@ -866,16 +866,42 @@ communicator_prefetch_receive(BufferTag tag)
 {
 	PrfHashEntry *entry;
 	PrefetchRequest hashkey;
+	PrefetchRequest *slot;
+	uint64 ring_index;
+	NeonRequestId request_id;
+	neon_request_lsns request_lsns;
+	bool stored;
 
 	Assert(readpage_reentrant_guard || AmPrewarmWorker); /* do not pump prefetch state in prewarm worker */
 	hashkey.buftag = tag;
 	entry = prfh_lookup(MyPState->prf_hash, &hashkey);
-	if (entry != NULL && prefetch_wait_for(entry->slot->my_ring_index))
-	{
-		prefetch_set_unused(entry->slot->my_ring_index);
-		return true;
-	}
-	return false;
+	if (entry == NULL)
+		return false;
+
+	/* 等待/中断可能重排 ring 或重建 hash，不能跨调用保留 entry 指针。
+	 * 固定原请求，回来后重新核实际 slot，不能消费后继或别的页面。 */
+	ring_index = entry->slot->my_ring_index;
+	request_id = entry->slot->reqid;
+	request_lsns = entry->slot->request_lsns;
+	if (!prefetch_wait_for(ring_index))
+		return false;
+	NEON_INJECTION_POINT("neon-prewarm-before-consume");
+	if (ring_index < MyPState->ring_last || ring_index >= MyPState->ring_unused)
+		return false;
+	slot = GetPrfSlot(ring_index);
+	if (slot->my_ring_index != ring_index || !BufferTagsEqual(&slot->buftag, &tag) ||
+		slot->reqid != request_id || slot->status != PRFS_RECEIVED ||
+		slot->request_lsns.request_lsn != request_lsns.request_lsn ||
+		slot->request_lsns.effective_request_lsn != request_lsns.effective_request_lsn ||
+		slot->request_lsns.not_modified_since != request_lsns.not_modified_since)
+		return false;
+
+	/* 响应到达（包括错误回包）不等于已安装缓存。LFC 标记只有原写入
+	 * 在有效代次成功发布才置位；清理 slot 前冻结这一实际结果。 */
+	stored = slot->response != NULL && slot->response->tag == T_NeonGetPageResponse &&
+		(slot->flags & PRFSF_LFC) != 0;
+	prefetch_set_unused(ring_index);
+	return stored;
 }
 
 /*
@@ -961,7 +987,6 @@ prefetch_set_unused(uint64 ring_index)
 		slot->response = NULL;
 
 		MyPState->n_responses_buffered -= 1;
-		MyPState->n_unused += 1;
 
 		MyNeonCounters->getpage_prefetches_buffered =
 			MyPState->n_responses_buffered;
@@ -971,6 +996,8 @@ prefetch_set_unused(uint64 ring_index)
 		Assert(slot->response == NULL);
 	}
 
+	/* 断连丢弃的 TAG_REMAINS 也占过一个原槽位，释放时同样归还。 */
+	MyPState->n_unused += 1;
 	prfh_delete(MyPState->prf_hash, slot);
 
 	/* clear all fields */

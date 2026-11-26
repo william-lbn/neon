@@ -7,6 +7,10 @@
 #include "postgres.h"
 #include "../neon_pgversioncompat.h"
 static void probe_prewarm_injection(const char *name);
+#ifdef NEON_LFC_REAL_COMMUNICATOR
+static void probe_comm_init(void);
+static void probe_comm_injection(const char *name);
+#endif
 #undef NEON_INJECTION_POINT
 #define NEON_INJECTION_POINT(name) probe_prewarm_injection(name)
 #include "../file_cache.c"
@@ -43,6 +47,7 @@ typedef struct ProbeGrants
     int access_stage;
     int access_action;
     pid_t access_worker;
+    int comm_fault;
 } ProbeGrants;
 static ProbeGrants *probe_grants;
 static BufferTag pending[8];
@@ -62,6 +67,9 @@ probe_prewarm_injection(const char *name)
                                   "neon-lfc-after-write-io"};
     int access_stage, action;
     bool held = LWLockHeldByMe(lfc_lock);
+#ifdef NEON_LFC_REAL_COMMUNICATOR
+    probe_comm_injection(name);
+#endif
     if (!held)
         LWLockAcquire(lfc_lock, LW_SHARED);
     stage = probe_grants->error_stage;
@@ -153,6 +161,9 @@ lfc_test_error_stage(PG_FUNCTION_ARGS)
     PG_RETURN_VOID();
 }
 
+#ifndef NEON_LFC_REAL_COMMUNICATOR
+void communicator_init(void) { }
+
 void
 communicator_prefetch_register_bufferv(BufferTag tag, neon_request_lsns *lsns,
                                      BlockNumber nblocks, const bits8 *mask)
@@ -186,6 +197,7 @@ communicator_prefetch_receive(BufferTag tag)
     received++;
     return false;
 }
+#endif
 
 XLogRecPtr
 neon_get_lwlsn(NRelFileInfo rinfo, ForkNumber forknum, BlockNumber blkno)
@@ -206,7 +218,7 @@ Datum
 lfc_test_network_mode(PG_FUNCTION_ARGS)
 {
     int mode = PG_GETARG_INT32(0);
-    if (mode < 0 || mode > 2)
+    if (mode < 0 || mode > 4)
         elog(ERROR, "invalid isolated prefetch mode");
     LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
     probe_grants->network_mode = mode;
@@ -284,6 +296,9 @@ request_shmem(void)
         previous_request();
     LfcShmemRequest();
     RequestAddinShmemSpace(sizeof(ProbeGrants));
+#ifdef NEON_LFC_REAL_COMMUNICATOR
+    RequestAddinShmemSpace(sizeof(neon_per_backend_counters) * NUM_NEON_PERF_COUNTER_SLOTS);
+#endif
 }
 
 static void
@@ -297,6 +312,13 @@ startup_shmem(void)
     probe_grants = ShmemInitStruct("isolated LFC grant samples", sizeof(ProbeGrants), &found);
     if (!found)
         memset(probe_grants, 0, sizeof(ProbeGrants));
+#ifdef NEON_LFC_REAL_COMMUNICATOR
+    neon_per_backend_counters_shared = ShmemInitStruct("isolated communicator counters",
+        sizeof(neon_per_backend_counters) * NUM_NEON_PERF_COUNTER_SLOTS, &found);
+    if (!found)
+        memset(neon_per_backend_counters_shared, 0,
+               sizeof(neon_per_backend_counters) * NUM_NEON_PERF_COUNTER_SLOTS);
+#endif
     LWLockRelease(AddinShmemInitLock);
 }
 
@@ -307,6 +329,9 @@ _PG_init(void)
     probe_previous_interrupts = ProcessInterruptsCallback;
     ProcessInterruptsCallback = probe_interrupts;
     lfc_init();
+#ifdef NEON_LFC_REAL_COMMUNICATOR
+    probe_comm_init();
+#endif
     previous_request = shmem_request_hook;
     shmem_request_hook = request_shmem;
     previous_startup = shmem_startup_hook;
@@ -516,3 +541,7 @@ lfc_test_gate_samples(PG_FUNCTION_ARGS)
     appendStringInfoChar(&result, ']');
     return DirectFunctionCall1(jsonb_in, CStringGetDatum(result.data));
 }
+
+#ifdef NEON_LFC_REAL_COMMUNICATOR
+#include "lfc_comm_transport.c"
+#endif
