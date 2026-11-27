@@ -26,6 +26,8 @@
 #include "utils/timestamp.h"
 
 #include "dsg_control.h"
+#include "lfc_allocation.h"
+#include "lfc_prewarm_envelope.h"
 
 /*- 其他官方PG版本未移植本能力时仍能加载Neon，明确协商为不支持。 */
 #if defined(__has_include)
@@ -50,6 +52,9 @@
 #define NEON_DSG_MAX_REQUEST_BYTES 16384
 
 PG_FUNCTION_INFO_V1(neon_dsg_capabilities);
+PG_FUNCTION_INFO_V1(neon_dsg_lfc_allocate);
+PG_FUNCTION_INFO_V1(neon_dsg_lfc_state);
+PG_FUNCTION_INFO_V1(neon_dsg_lfc_allocation_status);
 PG_FUNCTION_INFO_V1(neon_dsg_request_resize);
 PG_FUNCTION_INFO_V1(neon_dsg_resize_status);
 PG_FUNCTION_INFO_V1(neon_dsg_cancel_resize);
@@ -60,6 +65,8 @@ PG_FUNCTION_INFO_V1(neon_dsg_admission_status);
 PG_FUNCTION_INFO_V1(neon_dsg_admission_lease);
 PG_FUNCTION_INFO_V1(neon_dsg_admission_rearm_status);
 PG_FUNCTION_INFO_V1(neon_dsg_shared_cost);
+PG_FUNCTION_INFO_V1(neon_dsg_provider_cost);
+PG_FUNCTION_INFO_V1(neon_lfc_prewarm_envelope);
 PG_FUNCTION_INFO_V1(neon_dsg_work_state);
 PG_FUNCTION_INFO_V1(neon_dsg_connection_state);
 PG_FUNCTION_INFO_V1(neon_dsg_prepared_state);
@@ -1151,4 +1158,201 @@ Datum
 neon_dsg_admission_rearm_status(PG_FUNCTION_ARGS)
 {
 	return NeonDsgAdmissionLease(PG_GETARG_TEXT_PP(0), true);
+}
+
+
+/* 管理器复用原始 JSON、唯一键、强会话与固定 Compute 身份边界。 */
+static Datum
+NeonDsgLfcAllocation(text *raw, bool execute)
+{
+    NeonDsgCheckAdministrator();
+#ifdef NEON_DSG_CONTROL_SUPPORTED
+    Jsonb *input;
+    JsonbContainer *root, *key, *instance, *operation;
+    JsonbValue *plan;
+    LfcAllocationRequest request = {0};
+    char *canonical;
+    char *vm_uid;
+    char *compute_instance_id;
+
+    NeonDsgCheckEnabled();
+    input = NeonDsgParseRaw(raw);
+    root = &input->root;
+    NeonDsgObject(root, 11);
+    if (NeonDsgInteger(root, "protocol_version") != 1)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported LFC allocation protocol")));
+    key = NeonDsgChild(root, "key", 4);
+    instance = NeonDsgChild(key, "instance", 3);
+    operation = NeonDsgChild(key, "operation_id", 2);
+    vm_uid = NeonDsgId(instance, "vm_uid");
+    compute_instance_id = NeonDsgId(instance, "compute_instance_id");
+    request.boot_id = NeonDsgUint64(instance, "pg_boot_id");
+    request.issuer_epoch = NeonDsgUint64(key, "issuer_epoch");
+    request.revision = NeonDsgUint64(key, "revision");
+    request.operation_id_high = NeonDsgUint64(operation, "high");
+    request.operation_id_low = NeonDsgUint64(operation, "low");
+    request.step_ordinal = NeonDsgUint64(root, "step_ordinal");
+    request.capacity_generation = NeonDsgUint64(root, "expected_capacity_generation");
+    request.cache_generation = NeonDsgUint64(root, "expected_lfc_generation");
+    request.cache_sequence = NeonDsgUint64(root, "expected_lfc_sequence");
+    request.from_limit_bytes = NeonDsgUint64(root, "from_limit_bytes");
+    request.to_limit_bytes = NeonDsgUint64(root, "to_limit_bytes");
+    request.deadline_unix_ms = NeonDsgUint64(root, "deadline_unix_ms");
+    (void) NeonDsgId(root, "budget_commitment_id");
+    plan = NeonDsgField(root, "allocation_plan_sha256", jbvString);
+    if (plan->val.string.len != 64)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid LFC allocation plan hash")));
+    for (int i = 0; i < 64; i++)
+        if (!((plan->val.string.val[i] >= '0' && plan->val.string.val[i] <= '9') ||
+              (plan->val.string.val[i] >= 'a' && plan->val.string.val[i] <= 'f')))
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid LFC allocation plan hash")));
+    if (request.boot_id == 0 || request.issuer_epoch == 0 || request.revision == 0 ||
+        request.capacity_generation == 0 || request.deadline_unix_ms == 0 || request.step_ordinal == 0 ||
+        (request.operation_id_high == 0 && request.operation_id_low == 0) ||
+        strcmp(vm_uid, dsg_vm_uid) != 0 || strcmp(compute_instance_id, dsg_compute_instance_id) != 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("LFC allocation original instance differs")));
+    NeonDsgHashIntent(input, request.context_hash);
+    canonical = JsonbToCString(NULL, root, VARSIZE(input));
+    if (strlen(canonical) >= sizeof(request.original_json))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("LFC allocation intent exceeds native bound")));
+    strcpy(request.original_json, canonical);
+    return DirectFunctionCall1(jsonb_in, CStringGetDatum(LfcControlAllocation(&request, execute)));
+#else
+    NeonDsgUnsupported();
+    PG_RETURN_NULL();
+#endif
+}
+
+Datum
+neon_dsg_lfc_allocate(PG_FUNCTION_ARGS)
+{
+    return NeonDsgLfcAllocation(PG_GETARG_TEXT_PP(0), true);
+}
+
+Datum
+neon_dsg_lfc_allocation_status(PG_FUNCTION_ARGS)
+{
+    return NeonDsgLfcAllocation(PG_GETARG_TEXT_PP(0), false);
+}
+
+
+Datum
+neon_dsg_lfc_state(PG_FUNCTION_ARGS)
+{
+    NeonDsgCheckAdministrator();
+#ifdef NEON_DSG_CONTROL_SUPPORTED
+    NeonDsgCheckEnabled();
+    return DirectFunctionCall1(jsonb_in, CStringGetDatum(LfcControlAllocation(NULL, false)));
+#else
+    NeonDsgUnsupported();
+    PG_RETURN_NULL();
+#endif
+}
+
+
+#if defined(NEON_DSG_CONTROL_SUPPORTED) && defined(NEON_DSG_PROVIDER_COST_API_VERSION) && NEON_DSG_PROVIDER_COST_API_VERSION == 1
+static void
+NeonDsgAppendNullableProviderBytes(StringInfo output, bool known, Size value)
+{
+    if (known)
+        appendStringInfo(output, "\"%zu\"", value);
+    else
+        appendStringInfoString(output, "null");
+}
+#endif
+
+Datum
+neon_dsg_provider_cost(PG_FUNCTION_ARGS)
+{
+    StringInfoData output;
+
+    NeonDsgCheckAdministrator();
+    initStringInfo(&output);
+#if defined(NEON_DSG_CONTROL_SUPPORTED) && defined(NEON_DSG_PROVIDER_COST_API_VERSION) && NEON_DSG_PROVIDER_COST_API_VERSION == 1
+    {
+        static const char *arrays[] = {"descriptors", "blocks", "iocv", "checkpoint"};
+        DsgBufferProviderCost cost;
+        int i;
+
+        NeonDsgCheckEnabled();
+        DsgBufferGetProviderCost(&cost);
+        appendStringInfoString(&output,
+            "{\"protocol_version\":1,\"vm_shrink_permit\":false,\"supported\":true,"
+            "\"provider_cost_api_version\":1,\"observed\":");
+        NeonDsgAppendSnapshot(&output, &cost.observed);
+        appendStringInfo(&output,
+            ",\"cost\":{\"minimum_buffers\":%d,\"main_is_hugetlb\":%s,"
+            "\"normal_main_and_arrays_upper_bytes\":\"%zu\","
+            "\"hugetlb_main_and_arrays_upper_bytes\":\"%zu\",\"arrays\":[",
+            cost.minimum_buffers, cost.main_is_hugetlb ? "true" : "false",
+            cost.normal_main_and_arrays_upper_bytes, cost.hugetlb_main_and_arrays_upper_bytes);
+        for (i = 0; i < DSG_BUFFER_ARRAY_COUNT; i++)
+        {
+            const DsgRegionProviderFacts *facts = &cost.arrays[i];
+            const char *provider;
+
+            if ((int) facts->provider == 0)
+                provider = "normal";
+            else if ((int) facts->provider == 1)
+                provider = "hugetlb";
+            else
+                elog(ERROR, "unknown DSG region provider");
+            if (i != 0)
+                appendStringInfoChar(&output, ',');
+            appendStringInfo(&output,
+                "{\"array\":\"%s\",\"provider\":\"%s\",\"granule_bytes\":\"%zu\","
+                "\"backing_device\":\"" UINT64_FORMAT "\",\"backing_inode\":\"" UINT64_FORMAT "\","
+                "\"backing_present\":%s,\"identity_verified\":%s,\"mapping_noreserve\":%s,"
+                "\"system_errno\":%d,\"allocated_bytes_known\":%s,\"allocated_bytes\":",
+                arrays[i], provider, facts->granule_bytes, facts->backing_device, facts->backing_inode,
+                facts->backing_present ? "true" : "false", facts->identity_verified ? "true" : "false",
+                facts->mapping_noreserve ? "true" : "false", facts->system_errno,
+                facts->allocated_bytes_known ? "true" : "false");
+            NeonDsgAppendNullableProviderBytes(&output, facts->allocated_bytes_known, facts->allocated_bytes);
+            appendStringInfo(&output, ",\"reserved_bytes_known\":%s,\"reserved_bytes\":",
+                facts->reserved_bytes_known ? "true" : "false");
+            NeonDsgAppendNullableProviderBytes(&output, facts->reserved_bytes_known, facts->reserved_bytes);
+            appendStringInfoChar(&output, '}');
+        }
+        appendStringInfoString(&output, "]}}");
+    }
+#else
+    /* unsupported 单独表达；绝不把旧总成本投影成 normal=0/huge=0。 */
+    appendStringInfoString(&output,
+        "{\"protocol_version\":1,\"vm_shrink_permit\":false,\"supported\":false,"
+        "\"provider_cost_api_version\":0,\"cost\":null,\"observed\":");
+#ifdef NEON_DSG_CONTROL_SUPPORTED
+    {
+        DsgBufferSnapshot observed;
+        NeonDsgCheckEnabled();
+        DsgBufferGetSnapshot(&observed);
+        NeonDsgAppendSnapshot(&output, &observed);
+    }
+#else
+    appendStringInfoString(&output, "null");
+#endif
+    appendStringInfoChar(&output, '}');
+#endif
+    PG_RETURN_DATUM(NeonDsgJson(&output));
+}
+
+
+Datum
+neon_lfc_prewarm_envelope(PG_FUNCTION_ARGS)
+{
+    NeonDsgCheckAdministrator();
+#ifdef NEON_DSG_CONTROL_SUPPORTED
+    {
+        DsgBufferSnapshot pg;
+        char *raw;
+        NeonDsgCheckEnabled();
+        DsgBufferGetSnapshot(&pg);
+        raw = LfcPrewarmEnvelopeJson(dsg_vm_uid,dsg_compute_instance_id,pg.boot_id);
+        PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,CStringGetDatum(raw)));
+    }
+#else
+    PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,CStringGetDatum(
+        "{\"protocol_version\":1,\"scope\":\"original_prewarm_static_envelope\",\"supported\":false,"
+        "\"present\":false,\"instance\":null,\"source\":null,\"envelope\":null,\"native_cost\":null}")));
+#endif
 }

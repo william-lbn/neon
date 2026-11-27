@@ -61,6 +61,10 @@ make -C "$task_root/pgxn/neon_rmgr" PG_CONFIG="$pg_config" install
 make -C "$pg_build/src/test/modules/test_dsg_region" install
 make -C "$pg_build/src/test/modules/injection_points" install
 
+# 与本job精确PG17安装共用同一来源；PG18 native job可独立调用同CLI。
+lfc_reports=$(mktemp -d "$pg_build/dsga-lfc-components-XXXXXX")
+python3 "$task_root/ci/test-dsg-lfc-components.py" --major 17 --pg-prefix "$pg_install" --evidence "$lfc_reports"
+
 export NEON_TEST_PG_BIN="$pg_install/bin"
 export NEON_TEST_DSG_LIBRARY="$("$pg_config" --pkglibdir)/test_dsg_region"
 export NEON_TEST_RMGR_LIBRARY="$("$pg_config" --pkglibdir)/neon_rmgr"

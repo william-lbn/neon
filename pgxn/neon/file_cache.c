@@ -24,6 +24,11 @@
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "common/hashfn.h"
+#include "common/cryptohash.h"
+#include "access/detoast.h"
+#include "utils/json.h"
+#include <signal.h>
+#include "lfc_prewarm_envelope.h"
 #include "pgstat.h"
 #include "port/pg_bitutils.h"
 #include "port/pg_iovec.h"
@@ -59,6 +64,13 @@
 #include "hll.h"
 #include "bitmap.h"
 #include "file_cache.h"
+#include "lfc_allocation.h"
+#if defined(__has_include)
+#if __has_include("storage/dynamic_shared_buffers.h")
+#include "storage/dynamic_shared_buffers.h"
+#endif
+#endif
+#include "utils/datetime.h"
 #include "lfc_descriptor_tracker.h"
 #include "lfc_access_tracker.h"
 #include "lfc_prewarm_rate.h"
@@ -179,6 +191,7 @@ typedef struct LfcPrewarmWorkerArguments
 	dsm_handle manifest;
 	uint64 sequence;
 	uint64 cache_generation;
+	uint32 communicator_slots;
 } LfcPrewarmWorkerArguments;
 StaticAssertDecl(sizeof(LfcPrewarmWorkerArguments) <= BGW_EXTRALEN,
 				 "original prewarm worker arguments exceed PG bound");
@@ -249,6 +262,8 @@ typedef struct FileCacheControl
 	uint32		used_pages;		/* number of used pages */
 	uint32		pinned;			/* number of pinned chunks */
 	uint32		limit;			/* shared copy of lfc_size_limit */
+	pid_t prewarm_heavy_owner;
+	uint64 prewarm_deadline_us;
 	uint64		hits;
 	uint64		misses;
 	uint64		writes;			/* number of writes issued */
@@ -260,6 +275,7 @@ typedef struct FileCacheControl
 	uint64		reclaim_sequence;
 	bool		reclaim_exhausted;
 	LfcReclaimObservation reclaim;
+	LfcAllocationState allocation;
 	LfcDescriptorTracker descriptors;
 	LfcAccessTracker accesses;
 	dlist_head	lru;			/* double linked list for LRU replacement
@@ -322,7 +338,112 @@ static int	lfc_max_size;
 static int	lfc_size_limit;
 static int	lfc_prewarm_limit;
 static int	lfc_prewarm_batch;
-static int	lfc_prewarm_rate_kb;
+static int lfc_prewarm_rate_kb;
+static LfcPrewarmEnvelope lfc_static_envelope;
+static bool lfc_cache_allocation_control;
+
+/* 只在preload读取一次。后继GUC/环境写入不能修改出生预算。 */
+static bool
+lfc_envelope_decimal(const char **input, uint64 *value, bool last)
+{
+    const char *p = *input;
+    uint64 n = 0;
+    if (*p < '0' || *p > '9' || (*p == '0' && p[1] >= '0' && p[1] <= '9'))
+        return false;
+    do
+    {
+        unsigned int d = *p - '0';
+        if (n > (PG_UINT64_MAX - d) / 10)
+            return false;
+        n = n * 10 + d;
+        p++;
+    } while (*p >= '0' && *p <= '9');
+    if ((last && *p != '\0') || (!last && *p != ':'))
+        return false;
+    *input = last ? p : p + 1;
+    *value = n;
+    return true;
+}
+
+static void
+lfc_envelope_init(void)
+{
+    const char *wire = getenv("NEON_DSGA_PREWARM_ENVELOPE_V1");
+    const char *source = getenv("NEON_DSGA_PREWARM_SOURCE_V1");
+    const char *control = getenv("NEON_DSGA_CACHE_ALLOCATION_CONTROL_V1");
+    uint64 v[11];
+    const char *p;
+    unsigned char digest[32];
+    char hex[65];
+    pg_cryptohash_ctx *ctx;
+    int i, j;
+
+    if (control != NULL)
+    {
+        if (strcmp(control, "enabled-v1") != 0)
+            elog(FATAL, "invalid original cache allocation control profile");
+        lfc_cache_allocation_control = true;
+    }
+    if (wire == NULL && source == NULL)
+        return; /* legacy absence保留，不能回填数字。 */
+    if (wire == NULL || source == NULL || strlen(wire) > 512 ||
+        strlen(source) != 3 + 4 * 64 + 3 || strncmp(wire, "v1:", 3) != 0 ||
+        strncmp(source, "v1:", 3) != 0)
+        elog(FATAL, "invalid original prewarm envelope source");
+    p = wire + 3;
+    for (i = 0; i < 11; i++)
+        if (!lfc_envelope_decimal(&p, &v[i], i == 10))
+            elog(FATAL, "noncanonical original prewarm envelope");
+    if (v[0] > 1)
+        elog(FATAL, "invalid original prewarm enabled value");
+    for (i = 1; i < 11; i++)
+        if ((!v[0] && v[i] != 0) || (v[0] && v[i] == 0) ||
+            (i >= 6 && v[i] > PG_UINT32_MAX))
+            elog(FATAL, "invalid original prewarm static limit");
+    p = source + 3;
+    for (i = 0; i < 4; i++)
+    {
+        bool nonzero = false;
+        for (j = 0; j < 64; j++)
+        {
+            char c = *p++;
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                elog(FATAL, "invalid original prewarm source digest");
+            lfc_static_envelope.source[i][j] = c;
+            nonzero |= c != '0';
+        }
+        if (!nonzero || (i < 3 && *p++ != ':') || (i == 3 && *p != '\0'))
+            elog(FATAL, "invalid original prewarm source reference");
+    }
+    ctx = pg_cryptohash_create(PG_SHA256);
+    if (ctx == NULL || pg_cryptohash_init(ctx) < 0 ||
+        pg_cryptohash_update(ctx, (const uint8 *) wire, strlen(wire)) < 0 ||
+        pg_cryptohash_final(ctx, digest, sizeof(digest)) < 0)
+        elog(FATAL, "could not authenticate original prewarm wire");
+    pg_cryptohash_free(ctx);
+    for (i = 0; i < 32; i++)
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    if (strcmp(hex, lfc_static_envelope.source[3]) != 0)
+        elog(FATAL, "original prewarm envelope wire digest differs");
+    lfc_static_envelope.present = true;
+    lfc_static_envelope.enabled = v[0] != 0;
+    lfc_static_envelope.pg_private_reserve_bytes = v[1];
+    lfc_static_envelope.compute_outside_reserve_bytes = v[2];
+    lfc_static_envelope.metadata_decoded_max_bytes = v[3];
+    lfc_static_envelope.metadata_encoded_max_bytes = v[4];
+    lfc_static_envelope.decompress_window_max_bytes = v[5];
+    lfc_static_envelope.workers_max = (uint32) v[6];
+    lfc_static_envelope.batch_pages_max = (uint32) v[7];
+    lfc_static_envelope.requests_per_second_max = (uint32) v[8];
+    lfc_static_envelope.task_pages_max = (uint32) v[9];
+    lfc_static_envelope.task_lifetime_ms_max = (uint32) v[10];
+}
+
+static uint64 lfc_prewarm_now_us(void);
+static bool lfc_prewarm_export_static_ready(void);
+
+static bool lfc_prewarm_heavy_available_locked(void);
+
 static int	lfc_chunk_size_log = MAX_BLOCKS_PER_CHUNK_LOG;
 static int	lfc_blocks_per_chunk = MAX_BLOCKS_PER_CHUNK;
 static char *lfc_path;
@@ -444,13 +565,15 @@ bool lfc_store_prefetch_result;
 bool lfc_prewarm_update_ws_estimation;
 
 bool AmPrewarmWorker;
+static bool lfc_allocation_dispatch;
 static uint64 lfc_worker_sequence;
 static uint64 lfc_worker_cache_generation;
 
 static bool
 lfc_prewarm_worker_current_locked(void)
 {
-	return lfc_ctl->prewarm_active && !lfc_ctl->prewarm_canceled &&
+	return (lfc_ctl->prewarm_deadline_us == 0 || lfc_prewarm_now_us() < lfc_ctl->prewarm_deadline_us) &&
+		lfc_ctl->prewarm_active && !lfc_ctl->prewarm_canceled &&
 		LFC_ENABLED() && lfc_ctl->generation == lfc_worker_cache_generation &&
 		lfc_ctl->prewarm_cache_generation == lfc_worker_cache_generation &&
 		lfc_ctl->prewarm_identity.sequence == lfc_worker_sequence;
@@ -797,6 +920,7 @@ LfcShmemInit(void)
 								 &info,
 								 HASH_ELEM | HASH_BLOBS);
 		memset(lfc_ctl, 0, sizeof(FileCacheControl));
+		lfc_ctl->allocation.controlled = lfc_cache_allocation_control;
 		/* 身份秘密只生于本次 PG shared-memory boot；失败关闭新协议，旧缓存仍可用。 */
 		lfc_ctl->prewarm_task_key_available =
 			pg_strong_random(lfc_ctl->prewarm_task_key, sizeof(lfc_ctl->prewarm_task_key));
@@ -818,7 +942,7 @@ LfcShmemInit(void)
 			/* postmaster 尚未 fork，启动临时 fd 同样核实关闭结果。 */
 			lfc_descriptor_opened(&lfc_ctl->descriptors);
 			lfc_descriptor_closed(&lfc_ctl->descriptors, close(fd) == 0);
-			lfc_ctl->limit = SIZE_MB_TO_CHUNKS(lfc_size_limit);
+			lfc_ctl->limit = lfc_cache_allocation_control ? 0 : SIZE_MB_TO_CHUNKS(lfc_size_limit);
 		}
 
 		/* Initialize turnstile of condition variables */
@@ -890,6 +1014,13 @@ lfc_change_limit_hook(int newval, void *extra)
 		return;
 
 	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+
+	/* 受控模式归原 Owner；旧 SIGHUP/SET 不再竞争写同一个共享目标。 */
+	if (lfc_ctl->allocation.controlled && !lfc_allocation_dispatch)
+	{
+		LWLockRelease(lfc_lock);
+		return;
+	}
 
 	/* 代次耗尽后只能保持关闭，不能复用最后一代的 entry/fd 身份。 */
 	if ((lfc_ctl->reclaim_exhausted || lfc_ctl->generation == PG_UINT64_MAX) && new_size != 0)
@@ -989,6 +1120,7 @@ lfc_change_limit_hook(int newval, void *extra)
 void
 lfc_init(void)
 {
+	lfc_envelope_init();
 	/*
 	 * In order to create our shared memory area, we have to be loaded via
 	 * shared_preload_libraries.
@@ -1116,11 +1248,32 @@ FileCacheState*
 lfc_get_state(size_t max_entries)
 {
 	FileCacheState* fcs = NULL;
+	bool managed = lfc_static_envelope.present || lfc_cache_allocation_control;
 
 	if (lfc_maybe_disabled() || max_entries == 0)	/* fast exit if file cache is disabled */
 		return NULL;
 
-	LWLockAcquire(lfc_lock, LW_SHARED);
+
+    LWLockAcquire(lfc_lock, managed ? LW_EXCLUSIVE : LW_SHARED);
+    if (managed)
+    {
+        if (!LFC_ENABLED() || !lfc_prewarm_export_static_ready() ||
+            (lfc_cache_allocation_control && (lfc_ctl->allocation.phase != 2 ||
+             lfc_ctl->allocation.result_generation != lfc_ctl->generation ||
+             lfc_ctl->allocation.result_sequence != lfc_ctl->reclaim_sequence)))
+        {
+            LWLockRelease(lfc_lock);
+            return NULL;
+        }
+        if (lfc_ctl->prewarm_active || lfc_task_active(&lfc_ctl->prewarm_identity) ||
+            !lfc_prewarm_heavy_available_locked())
+        {
+            LWLockRelease(lfc_lock);
+            ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                errmsg("original native heavy window remains occupied")));
+        }
+        lfc_ctl->prewarm_heavy_owner = MyProcPid;
+    }
 
 	if (LFC_ENABLED())
 	{
@@ -1129,7 +1282,13 @@ lfc_get_state(size_t max_entries)
 		uint8* bitmap;
 		size_t n_pages = 0;
 		size_t n_entries = Min(max_entries, lfc_ctl->used - lfc_ctl->pinned);
-		size_t state_size = FILE_CACHE_STATE_SIZE_FOR_CHUNKS(n_entries);
+
+        size_t state_size = FILE_CACHE_STATE_SIZE_FOR_CHUNKS(n_entries);
+        if (managed && state_size > lfc_static_envelope.metadata_decoded_max_bytes)
+        {
+            LWLockRelease(lfc_lock);
+            ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("original metadata export exceeds static budget")));
+        }
 		fcs = (FileCacheState*)palloc0(state_size);
 		SET_VARSIZE(fcs, state_size);
 		fcs->magic = FILE_CACHE_STATE_MAGIC;
@@ -1186,6 +1345,157 @@ typedef struct LfcPrewarmTask
 	bool identity_started;
 	bool dsm_creation_unknown;
 } LfcPrewarmTask;
+
+
+/* 同原lfc_lock的单窗口；任务结束/future退出不是Backend大缓冲已消失。
+ * ESRCH才回收原占用。权限错误、仍活、PID复用均保守busy，不靠TTL。 */
+static bool
+lfc_prewarm_heavy_available_locked(void)
+{
+    if (lfc_ctl->prewarm_heavy_owner != 0 &&
+        kill(lfc_ctl->prewarm_heavy_owner, 0) < 0 && errno == ESRCH)
+        lfc_ctl->prewarm_heavy_owner = 0;
+    return lfc_ctl->prewarm_heavy_owner == 0;
+}
+
+typedef struct LfcNativePrewarmCost
+{
+    bool supported;
+    const char *reason;
+    uint64 slots, input, manifest, task, communicator, workers, required;
+} LfcNativePrewarmCost;
+
+static bool
+lfc_prewarm_cost_add(uint64 *total, uint64 amount)
+{
+    if (amount > PG_UINT64_MAX - *total)
+        return false;
+    *total += amount;
+    return true;
+}
+
+static LfcNativePrewarmCost
+lfc_native_prewarm_cost(void)
+{
+    const LfcPrewarmEnvelope *e = &lfc_static_envelope;
+    LfcNativePrewarmCost c = {0};
+    uint64 d, page;
+    c.reason = "disabled_or_absent";
+    if (!e->present || !e->enabled)
+        return c;
+    c.reason = "unsupported_native_geometry";
+    d = e->metadata_decoded_max_bytes;
+    if (d < sizeof(FileCacheState) || d > MaxAllocSize ||
+        e->workers_max > MAX_PREWARM_WORKERS || e->batch_pages_max < 16 ||
+        e->batch_pages_max > 1024 || e->task_lifetime_ms_max > PG_UINT64_MAX / 1000)
+        return c;
+    c.slots = e->batch_pages_max;
+    if (!communicator_prewarm_cost((uint32) c.slots, &c.communicator))
+        return c;
+    page = (uint64) sysconf(_SC_PAGESIZE);
+    if (page == 0 || page > (64 << 10) || (page & (page - 1)) != 0 ||
+        d > PG_UINT64_MAX - page + 1 || d > PG_UINT64_MAX / 3)
+        return c;
+    /* extended bytea Bind body + bytea receive result + possible detoast copy。
+     * 不生成hex SQL；调用方使用其他格式不得消费此成本资格。 */
+    c.input = d * 3;
+    c.manifest = (d + page - 1) & ~(page - 1);
+    c.task = sizeof(LfcPrewarmTask) + sizeof(uint64);
+    if (c.communicator > PG_UINT64_MAX / e->workers_max)
+        return c;
+    c.workers = c.communicator * e->workers_max;
+    c.required = c.input;
+    if (!lfc_prewarm_cost_add(&c.required, c.manifest) ||
+        !lfc_prewarm_cost_add(&c.required, c.task) ||
+        !lfc_prewarm_cost_add(&c.required, c.workers) ||
+        /* 主backend两个可变palloc的allocator余量。栈/PG/libpq/不透明注册
+         * 基线由原private base持续覆盖，不能将这份C增量冒充全P。 */
+        !lfc_prewarm_cost_add(&c.required, 2 * (uint64) ALLOCSET_DEFAULT_MAXSIZE))
+        return c;
+    c.reason = "ok";
+    c.supported = true;
+    return c;
+}
+
+static bool
+lfc_prewarm_export_static_ready(void)
+{
+    LfcNativePrewarmCost c = lfc_native_prewarm_cost();
+    return c.supported && lfc_static_envelope.enabled &&
+        c.required <= lfc_static_envelope.pg_private_reserve_bytes;
+}
+
+static void
+lfc_prewarm_require_static_window(bool starting)
+{
+    LfcNativePrewarmCost c;
+    if (!lfc_static_envelope.present && !lfc_cache_allocation_control)
+        return;
+    c = lfc_native_prewarm_cost();
+    if (!c.supported || !lfc_static_envelope.enabled ||
+        c.required > lfc_static_envelope.pg_private_reserve_bytes)
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("original static prewarm budget is unavailable")));
+    LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+    if (!LFC_ENABLED() || (lfc_cache_allocation_control &&
+        (lfc_ctl->allocation.phase != 2 || lfc_ctl->allocation.result_generation != lfc_ctl->generation ||
+         lfc_ctl->allocation.result_sequence != lfc_ctl->reclaim_sequence)) ||
+        (starting ? !lfc_prewarm_heavy_available_locked() : lfc_ctl->prewarm_heavy_owner != MyProcPid))
+    {
+        LWLockRelease(lfc_lock);
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("original cache or heavy Backend window is unavailable")));
+    }
+    if (starting)
+        lfc_ctl->prewarm_heavy_owner = MyProcPid;
+    LWLockRelease(lfc_lock);
+}
+
+char *
+LfcPrewarmEnvelopeJson(const char *vm_uid, const char *compute_id, uint64 boot)
+{
+    const LfcPrewarmEnvelope *e = &lfc_static_envelope;
+    LfcNativePrewarmCost c = lfc_native_prewarm_cost();
+    StringInfoData o;
+    initStringInfo(&o);
+    appendStringInfo(&o, "{\"protocol_version\":1,\"scope\":\"original_prewarm_static_envelope\","
+                         "\"supported\":true,\"present\":%s,", e->present ? "true" : "false");
+    if (!e->present)
+    {
+        appendStringInfoString(&o, "\"instance\":null,\"source\":null,\"envelope\":null,\"native_cost\":null}");
+        return o.data;
+    }
+    appendStringInfoString(&o, "\"instance\":{\"vm_uid\":");escape_json(&o, vm_uid);
+    appendStringInfoString(&o, ",\"compute_instance_id\":");escape_json(&o, compute_id);
+    appendStringInfo(&o, ",\"pg_boot_id\":\"" UINT64_FORMAT "\"},\"source\":{"
+        "\"runtime_document_sha256\":\"%s\",\"resource_source_sha256\":\"%s\","
+        "\"native_policy_sha256\":\"%s\",\"envelope_wire_sha256\":\"%s\"},"
+        "\"envelope\":{\"protocol_version\":1,\"enabled\":%s,"
+        "\"pg_private_reserve_bytes\":\"" UINT64_FORMAT "\","
+        "\"compute_outside_reserve_bytes\":\"" UINT64_FORMAT "\","
+        "\"metadata_decoded_max_bytes\":\"" UINT64_FORMAT "\","
+        "\"metadata_encoded_max_bytes\":\"" UINT64_FORMAT "\","
+        "\"decompress_window_max_bytes\":\"" UINT64_FORMAT "\","
+        "\"workers_max\":%u,\"batch_pages_max\":%u,\"requests_per_second_max\":%u,"
+        "\"task_pages_max\":%u,\"task_lifetime_ms_max\":%u},"
+        "\"native_cost\":{\"protocol_version\":1,\"scope\":\"c_visible_prewarm_increment\","
+        "\"supported\":%s,\"reason_code\":\"%s\",\"requires_original_private_base\":true,",
+        boot,e->source[0],e->source[1],e->source[2],e->source[3],e->enabled?"true":"false",
+        e->pg_private_reserve_bytes,e->compute_outside_reserve_bytes,e->metadata_decoded_max_bytes,
+        e->metadata_encoded_max_bytes,e->decompress_window_max_bytes,e->workers_max,e->batch_pages_max,
+        e->requests_per_second_max,e->task_pages_max,e->task_lifetime_ms_max,c.supported?"true":"false",c.reason);
+    if (!c.supported)
+        appendStringInfoString(&o,"\"communicator_slots\":null,\"metadata_input_upper_bytes\":null,"
+            "\"manifest_upper_bytes\":null,\"task_private_upper_bytes\":null,"
+            "\"communicator_per_worker_upper_bytes\":null,\"workers_upper_bytes\":null,\"pg_private_required_bytes\":null}}");
+    else
+        appendStringInfo(&o,"\"communicator_slots\":\"" UINT64_FORMAT "\","
+            "\"metadata_input_upper_bytes\":\"" UINT64_FORMAT "\",\"manifest_upper_bytes\":\"" UINT64_FORMAT "\","
+            "\"task_private_upper_bytes\":\"" UINT64_FORMAT "\",\"communicator_per_worker_upper_bytes\":\"" UINT64_FORMAT "\","
+            "\"workers_upper_bytes\":\"" UINT64_FORMAT "\",\"pg_private_required_bytes\":\"" UINT64_FORMAT "\"}}",
+            c.slots,c.input,c.manifest,c.task,c.communicator,c.workers,c.required);
+    return o.data;
+}
 
 typedef struct LfcPrewarmReceipt
 {
@@ -1438,6 +1748,10 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 	LfcPrewarmTask *task;
 	LfcPrewarmWorkerArguments arguments = {0};
 
+	if (lfc_static_envelope.present)
+		prewarm_batch = Min(prewarm_batch, lfc_static_envelope.batch_pages_max);
+
+
 
 	/* ensure_opened 与描述符计数都受原锁保护；关闭的缓存不能被预热重开。 */
 	if (lfc_ctl == NULL)
@@ -1461,6 +1775,8 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 		return;
 	}
 
+	if (lfc_static_envelope.present && (n_workers > lfc_static_envelope.workers_max || prewarm_batch < 16))
+		elog(ERROR,"original prewarm concurrency exceeds static budget");
 	if (n_workers > MAX_PREWARM_WORKERS)
 	{
 		elog(ERROR, "LFC: Too much prewarm workers, maximum is %d", MAX_PREWARM_WORKERS);
@@ -1473,6 +1789,8 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 	}
 
 	fcs_size = VARSIZE(fcs);
+	if (lfc_static_envelope.present && fcs_size > lfc_static_envelope.metadata_decoded_max_bytes)
+		elog(ERROR,"original prewarm metadata exceeds static budget");
 	if (fcs_size < sizeof(FileCacheState))
 		elog(ERROR, "LFC: Invalid file cache state size: %zu", fcs_size);
 
@@ -1507,6 +1825,8 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 		(n_entries == fcs->n_chunks && selected_pages != fcs->n_pages))
 		elog(ERROR, "LFC: Invalid file cache state page count: %u", fcs->n_pages);
 
+	if (lfc_static_envelope.present && selected_pages > lfc_static_envelope.task_pages_max)
+		elog(ERROR,"original prewarm task page budget exceeded");
 	task = palloc0(sizeof(*task));
 	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 
@@ -1566,14 +1886,25 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 		lfc_ctl->prewarm_active = true;
 		lfc_ctl->prewarm_canceled = false;
 		lfc_ctl->prewarm_batch = prewarm_batch;
-		lfc_ctl->prewarm_rate_bytes = (uint64) lfc_prewarm_rate_kb * 1024;
+
+        lfc_ctl->prewarm_rate_bytes = (uint64) lfc_prewarm_rate_kb * 1024;
+        lfc_ctl->prewarm_deadline_us = 0;
+        if (lfc_static_envelope.present)
+        {
+            uint64 budget_rate = (uint64) lfc_static_envelope.requests_per_second_max * BLCKSZ;
+            if (lfc_ctl->prewarm_rate_bytes == 0 || lfc_ctl->prewarm_rate_bytes > budget_rate)
+                lfc_ctl->prewarm_rate_bytes = budget_rate;
+            lfc_ctl->prewarm_deadline_us = lfc_prewarm_now_us() +
+                (uint64) lfc_static_envelope.task_lifetime_ms_max * 1000;
+        }
 		lfc_ctl->prewarm_next_request_us = 0;
 		lfc_ctl->total_prewarm_pages = selected_pages;
 		lfc_ctl->prewarm_lfc_state_handle = dsm_segment_handle(seg);
 		lfc_ctl->prewarm_cache_generation = lfc_ctl->generation;
 		memset(lfc_ctl->prewarm_workers, 0, n_workers*sizeof(PrewarmWorkerState));
 		task->published = true;
-		arguments.version = 1;
+		arguments.version = lfc_static_envelope.present ? 2 : 1;
+		arguments.communicator_slots = lfc_static_envelope.present ? prewarm_batch : 0;
 		arguments.workers = n_workers;
 		arguments.entries = n_entries;
 		arguments.batch = prewarm_batch;
@@ -1634,7 +1965,8 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 				CHECK_FOR_INTERRUPTS();
 				ResetLatch(MyLatch);
 				LWLockAcquire(lfc_lock, LW_SHARED);
-				current = lfc_ctl->prewarm_identity.sequence == arguments.sequence &&
+				current = (lfc_ctl->prewarm_deadline_us == 0 || lfc_prewarm_now_us() < lfc_ctl->prewarm_deadline_us) &&
+					lfc_ctl->prewarm_identity.sequence == arguments.sequence &&
 					lfc_ctl->prewarm_cache_generation == arguments.cache_generation &&
 					lfc_ctl->generation == arguments.cache_generation &&
 					LFC_ENABLED() && !lfc_ctl->prewarm_canceled;
@@ -1680,8 +2012,12 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 }
 
 void
-lfc_prewarm(FileCacheState *fcs, uint32 n_workers)
+lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 {
+    if (lfc_static_envelope.present || lfc_cache_allocation_control)
+    {
+        ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("managed prewarm requires original task entry")));
+    }
 	lfc_prewarm_run(fcs, n_workers, 0, NULL);
 }
 
@@ -1775,7 +2111,7 @@ lfc_prewarm_main(Datum main_arg)
 	BackgroundWorkerUnblockSignals();
 
 	memcpy(&arguments, MyBgworkerEntry->bgw_extra, sizeof(arguments));
-	if (arguments.version != 1 || arguments.worker_id != worker_id ||
+	if ((arguments.version != 1 && arguments.version != 2) || arguments.worker_id != worker_id ||
 		arguments.workers == 0 || arguments.workers > MAX_PREWARM_WORKERS ||
 		worker_id >= arguments.workers || arguments.entries == 0 || arguments.batch == 0)
 		elog(ERROR, "LFC: invalid original prewarm worker arguments");
@@ -1795,6 +2131,19 @@ lfc_prewarm_main(Datum main_arg)
 	/* 无数据库连接的 BGW 也须拥有原同步 pin/DSM 的错误和退出清理。 */
 	if (CurrentResourceOwner == NULL)
 		CreateAuxProcessResourceOwner();
+
+    if (arguments.version == 2)
+    {
+        if (!lfc_static_envelope.present || !lfc_static_envelope.enabled ||
+            arguments.communicator_slots != arguments.batch || arguments.batch > lfc_static_envelope.batch_pages_max ||
+            arguments.workers > lfc_static_envelope.workers_max)
+            elog(ERROR,"original worker static envelope differs");
+        communicator_prepare_prewarm(arguments.communicator_slots);
+    }
+    else if (lfc_static_envelope.present || arguments.communicator_slots != 0)
+    {
+        elog(ERROR,"legacy worker cannot borrow a managed static envelope");
+    }
 	communicator_init();
 	seg = dsm_attach(arguments.manifest);
 	if (seg == NULL)
@@ -3207,13 +3556,17 @@ PG_FUNCTION_INFO_V1(prewarm_local_cache);
 Datum
 prewarm_local_cache(PG_FUNCTION_ARGS)
 {
-	bytea* state = PG_GETARG_BYTEA_P(0);
-	uint32 n_workers =  PG_GETARG_INT32(1);
-	FileCacheState* fcs = (FileCacheState*)state;
+    FileCacheState *state;
+    uint32 workers;
 
-	lfc_prewarm(fcs, n_workers);
-
-	PG_RETURN_NULL();
+    if (lfc_static_envelope.present || lfc_cache_allocation_control)
+    {
+        ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("managed prewarm requires original task entry")));
+    }
+    state = (FileCacheState *) PG_GETARG_BYTEA_P(0);
+    workers = PG_GETARG_UINT32(1);
+    lfc_prewarm(state, workers);
+    PG_RETURN_NULL();
 }
 
 /* v2 控制入口只供已有维护身份；票据本身不授予任何资源额度。 */
@@ -3293,6 +3646,7 @@ begin_prewarm_task(PG_FUNCTION_ARGS)
 	char ticket[LFC_TASK_TOKEN_LENGTH + 1];
 
 	lfc_prewarm_require_task_protocol();
+	lfc_prewarm_require_static_window(true);
 	lfc_register_exit_cleanup();
 	actor = lfc_prewarm_actor();
 	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
@@ -3395,6 +3749,7 @@ prewarm_local_cache_task(PG_FUNCTION_ARGS)
 	Datum result = (Datum) 0;
 
 	lfc_prewarm_require_task_protocol();
+	lfc_prewarm_require_static_window(false);
 	sequence = lfc_prewarm_read_ticket(PG_GETARG_TEXT_PP(1), ticket);
 	lfc_register_exit_cleanup();
 	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
@@ -3409,8 +3764,13 @@ prewarm_local_cache_task(PG_FUNCTION_ARGS)
 	guard->sequence = sequence;
 	PG_ENSURE_ERROR_CLEANUP(lfc_prewarm_abandon_guarded, PointerGetDatum(guard));
 	{
-		FileCacheState *state = (FileCacheState *) PG_GETARG_BYTEA_P(0);
-		uint32 workers = PG_GETARG_UINT32(2);
+
+        FileCacheState *state;
+        uint32 workers = PG_GETARG_UINT32(2);
+        if (lfc_static_envelope.present &&
+            toast_raw_datum_size(PG_GETARG_DATUM(0)) > lfc_static_envelope.metadata_decoded_max_bytes)
+            ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("original prewarm metadata exceeds static budget")));
+        state = (FileCacheState *) PG_GETARG_BYTEA_P(0);
 
 		lfc_prewarm_run(state, workers, sequence, &receipt);
 		if (receipt.sequence == 0)
@@ -3483,4 +3843,200 @@ get_prewarm_info(PG_FUNCTION_ARGS)
 	values[3] = Int32GetDatum(active_workers);
 
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+
+/* 原 PG resize 锁同时约束 LFC 子步骤；接管必须等旧执行者实际退出才 FENCED。
+ * 记录只证明 LFC 目标执行。旧 fd/同步 I/O、内核页、normal 和 Host 分别结算。 */
+static void
+lfc_allocation_hash_json(char *output, const unsigned char *digest)
+{
+    static const char hex[] = "0123456789abcdef";
+    output[0] = '"';
+    for (int i=0; i<32; i++)
+    {
+        output[1+i*2] = hex[digest[i] >> 4];
+        output[2+i*2] = hex[digest[i] & 15];
+    }
+    output[65] = '"';
+    output[66] = 0;
+}
+
+char *
+LfcControlAllocation(const LfcAllocationRequest *request, bool execute)
+{
+#if defined(NEON_DSG_BUFFER_API_VERSION) && NEON_DSG_BUFFER_API_VERSION == 6
+    StringInfoData output;
+    DsgBufferSnapshot pg;
+    LfcAllocationState original;
+    char original_context[67] = "null";
+    char requested_context[67] = "null";
+    const char *disposition = "not_found";
+    bool locked = false;
+    bool dispatch = false;
+    bool same_key;
+    bool current;
+    bool prewarm;
+    LfcDescriptorTracker descriptors;
+    LfcAccessTracker accesses;
+    uint64 limit;
+    uint64 generation;
+    uint64 sequence;
+    uint64 now_ms = (uint64) (GetCurrentTimestamp() / 1000) +
+        (uint64) (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * USECS_PER_DAY / 1000;
+
+    if (DSBCtrl == NULL || !is_normal_backend())
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("original LFC allocation requires an enabled PG and LFC")));
+    if (request != NULL && (request->to_limit_bytes % MB != 0 || request->from_limit_bytes % MB != 0 ||
+        request->to_limit_bytes > (uint64) lfc_max_size * MB ||
+        request->to_limit_bytes / MB > INT_MAX || request->capacity_generation == 0 ||
+        request->to_limit_bytes % ((uint64) lfc_blocks_per_chunk * BLCKSZ) != 0 ||
+        request->from_limit_bytes % ((uint64) lfc_blocks_per_chunk * BLCKSZ) != 0))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("LFC allocation target is not an exact supported granule")));
+
+    /* 查询与相同意图的重放只读原记录，绝不再次执行未知副作用。 */
+    LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+    original = lfc_ctl->allocation;
+    same_key = request != NULL && original.phase != 0 &&
+        original.request.boot_id == request->boot_id &&
+        original.request.issuer_epoch == request->issuer_epoch &&
+        original.request.revision == request->revision &&
+        original.request.operation_id_high == request->operation_id_high &&
+        original.request.operation_id_low == request->operation_id_low &&
+        original.request.step_ordinal == request->step_ordinal;
+    if (same_key)
+        disposition = memcmp(original.request.context_hash, request->context_hash, 32) != 0 ?
+            "conflict" : original.phase == 2 ? "replayed" : "unconfirmed";
+    else if (!execute)
+        disposition = request == NULL ? "observed" : "not_found";
+    else if (original.phase == 1)
+        disposition = "busy";
+    else if (original.phase != 0 &&
+             (request->issuer_epoch < original.request.issuer_epoch ||
+              (request->issuer_epoch == original.request.issuer_epoch &&
+               (request->revision < original.request.revision ||
+                (request->revision == original.request.revision &&
+                 (request->operation_id_high != original.request.operation_id_high ||
+                  request->operation_id_low != original.request.operation_id_low ||
+                  request->step_ordinal <= original.request.step_ordinal))))))
+        disposition = "stale";
+    else if (request->deadline_unix_ms <= now_ms)
+        disposition = "deadline_expired";
+    else
+        dispatch = true;
+    LWLockRelease(lfc_lock);
+
+    if (dispatch)
+    {
+        /* 不等待另一个原生资源操作。未取得串行权不登记、也不返回 NoEffect。 */
+        locked = LWLockConditionalAcquire(&DSBCtrl->resize_lock, LW_EXCLUSIVE);
+        if (!locked)
+            disposition = "busy";
+        else
+        {
+            RESUME_INTERRUPTS();
+            PG_TRY();
+            {
+                DsgBufferGetSnapshot(&pg);
+                LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+                if (lfc_ctl->allocation.phase == 1 ||
+                    lfc_ctl->allocation.phase != original.phase ||
+                    (original.phase != 0 && memcmp(lfc_ctl->allocation.request.context_hash,
+                                                  original.request.context_hash, 32) != 0))
+                    disposition = "busy";
+                else if (request->boot_id != pg.boot_id ||
+                         request->issuer_epoch != pg.issuer_floor_epoch ||
+                         request->capacity_generation != pg.generation)
+                    disposition = "stale";
+                else if (lfc_ctl->reclaim_exhausted ||
+                         lfc_ctl->generation != request->cache_generation ||
+                         lfc_ctl->reclaim_sequence != request->cache_sequence ||
+                         (uint64) lfc_ctl->limit * lfc_blocks_per_chunk * BLCKSZ != request->from_limit_bytes)
+                    disposition = "rejected";
+                else
+                {
+                    /* 全份原文在原锁内发布后才调用可能失败的文件路径。
+                     * ERROR/FATAL 保留 phase=unconfirmed，不用 current==target 清除未知。 */
+                    lfc_ctl->allocation.controlled = true;
+                    lfc_ctl->allocation.phase = 1;
+                    lfc_ctl->allocation.request = *request;
+                    dispatch = true;
+                }
+                if (strcmp(disposition, "not_found") != 0)
+                    dispatch = false;
+                LWLockRelease(lfc_lock);
+                if (dispatch)
+                {
+                    NEON_INJECTION_POINT("neon-lfc-allocation-after-publish");
+                    lfc_allocation_dispatch = true;
+                    lfc_change_limit_hook((int) (request->to_limit_bytes / MB), NULL);
+                    lfc_allocation_dispatch = false;
+                    LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
+                    if ((uint64) lfc_ctl->limit * lfc_blocks_per_chunk * BLCKSZ == request->to_limit_bytes &&
+                        !lfc_ctl->reclaim_exhausted)
+                    {
+                        lfc_ctl->allocation.phase = 2;
+                        lfc_ctl->allocation.result_generation = lfc_ctl->generation;
+                        lfc_ctl->allocation.result_sequence = lfc_ctl->reclaim_sequence;
+                        disposition = "applied";
+                    }
+                    else
+                        disposition = "unconfirmed";
+                    LWLockRelease(lfc_lock);
+                }
+            }
+            PG_FINALLY();
+            {
+                lfc_allocation_dispatch = false;
+                HOLD_INTERRUPTS();
+                LWLockRelease(&DSBCtrl->resize_lock);
+            }
+            PG_END_TRY();
+        }
+    }
+
+    DsgBufferGetSnapshot(&pg);
+    initStringInfo(&output);
+    LWLockAcquire(lfc_lock, LW_SHARED);
+    original = lfc_ctl->allocation;
+    limit = (uint64) lfc_ctl->limit * lfc_blocks_per_chunk * BLCKSZ;
+    generation = lfc_ctl->generation;
+    sequence = lfc_ctl->reclaim_sequence;
+    current = original.phase == 2 && original.result_generation == generation &&
+        original.result_sequence == sequence && original.request.to_limit_bytes == limit &&
+        !lfc_ctl->reclaim_exhausted;
+    /* appendStringInfo 会分配，因此只在锁内复制有界原状态。 */
+    prewarm = lfc_ctl->prewarm_active;
+    descriptors = lfc_ctl->descriptors;
+    accesses = lfc_ctl->accesses;
+    LWLockRelease(lfc_lock);
+    if (original.phase != 0)
+        lfc_allocation_hash_json(original_context, original.request.context_hash);
+    if (request != NULL)
+        lfc_allocation_hash_json(requested_context, request->context_hash);
+    appendStringInfo(&output,
+        "{\"protocol_version\":1,\"disposition\":\"%s\",\"phase\":\"%s\",\"original\":%s,\"requested\":%s,"
+        "\"observed\":{\"pg_boot_id\":\"" UINT64_FORMAT "\",\"capacity_generation\":\"" UINT64_FORMAT
+        "\",\"issuer_floor_epoch\":\"" UINT64_FORMAT "\",\"lfc_generation\":\"" UINT64_FORMAT
+        "\",\"lfc_sequence\":\"" UINT64_FORMAT "\",\"shared_limit_bytes\":\"" UINT64_FORMAT
+        "\",\"max_bytes\":\"" UINT64_FORMAT "\",\"controlled\":%s,\"prewarm_active\":%s,"
+        "\"descriptor_references\":\"" UINT64_FORMAT "\",\"descriptor_tracking_complete\":%s,"
+        "\"synchronous_operations\":\"" UINT64_FORMAT "\",\"synchronous_io_scopes\":\"" UINT64_FORMAT
+        "\",\"synchronous_tracking_complete\":%s,\"original_current\":%s,"
+        "\"release_authorized\":false,\"kernel_release_proven\":false,\"chunk_bytes\":\"" UINT64_FORMAT "\"},\"context_format\":\"postgres_jsonb_out_ascii_v1\",\"original_context_sha256\":%s,\"requested_context_sha256\":%s}",
+        disposition, original.phase == 0 ? (original.controlled ? "bootstrap_closed" : "none") : original.phase == 2 ? "applied" : "unconfirmed",
+        original.phase == 0 ? "null" : original.request.original_json,
+        request == NULL ? "null" : request->original_json,
+        pg.boot_id, pg.generation, pg.issuer_floor_epoch, generation, sequence,
+        limit, (uint64) lfc_max_size * MB, original.controlled ? "true" : "false",
+        prewarm ? "true" : "false", descriptors.references,
+        !descriptors.uncertain ? "true" : "false", accesses.operations, accesses.io_scopes,
+        !accesses.uncertain ? "true" : "false", current ? "true" : "false", (uint64) lfc_blocks_per_chunk * BLCKSZ, original_context, requested_context);
+    return output.data;
+#else
+    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("native LFC allocation is unavailable")));
+    return NULL;
+#endif
 }

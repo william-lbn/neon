@@ -29,7 +29,7 @@ def run_task_checks(controller, other, session_type, pg, socket, port, source, m
         target = extension/f'lfc_task_probe--{before}--{after}.sql'
         target.write_bytes((source/name).read_bytes())
         target.chmod(0o644)
-    assert "default_version = '1.20'" in (source/'neon.control').read_text()
+    assert "default_version = '1.21'" in (source/'neon.control').read_text()
     control = extension/'lfc_task_probe.control'
     control.write_text(f"default_version='1.20'\nrelocatable=true\nmodule_pathname='{module}'\n")
     control.chmod(0o644)

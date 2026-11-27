@@ -16,9 +16,7 @@ use compute_api::dsg_admission::{
     DsgAdmissionCloseRequest, DsgAdmissionContinuationRequest, DsgAdmissionRequest,
 };
 use compute_api::dsg_auth::DsgHttpClaims;
-use compute_api::dsg_client::{
-    DsgAdmissionCallError, DsgCallError, DsgFenceCallError,
-};
+use compute_api::dsg_client::{DsgAdmissionCallError, DsgCallError, DsgFenceCallError};
 use compute_api::dsg_control::{
     DsgIssuerFenceRequest, DsgOperationKey, DsgOperationQuery, DsgResizeRequest,
 };
@@ -42,9 +40,20 @@ pub(in crate::http) fn router(compute_id: String, jwks: JwkSet) -> Router<Arc<Co
             post(service_login::reconcile),
         )
         .route("/dsg/v1/memory", get(memory))
+        .route("/dsg/v1/cache/lfc", get(lfc_allocation_state))
+        .route("/dsg/v1/cache/lfc/allocate", post(lfc_allocate))
+        .route("/dsg/v1/cache/lfc/status", post(lfc_allocation_status))
+        .route(
+            "/dsg/v1/cache/lfc/acknowledge",
+            post(lfc_allocation_acknowledge),
+        )
         .route("/dsg/v1/cache/observation", get(cache_observation))
-        .route("/dsg/v1/cache/logical-demand", get(logical_demand_observation))
+        .route(
+            "/dsg/v1/cache/logical-demand",
+            get(logical_demand_observation),
+        )
         .route("/dsg/v1/budget/shared", get(shared_cost))
+        .route("/dsg/v1/budget/provider", get(provider_cost))
         .route("/dsg/v1/work/state", get(work_state))
         .route("/dsg/v1/connections/state", get(connection_state))
         .route("/dsg/v1/work/prepared", get(prepared_state))
@@ -200,13 +209,16 @@ async fn client<'a>(
     if claims.vm_uid != spec.vm_uid || claims.compute_instance_id != spec.compute_instance_id {
         return Err(failure(StatusCode::FORBIDDEN, "wrong_instance", None));
     }
-    compute.dsg_management_client(observe_during_suspension).await.map_err(|_| {
-        failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "management_unavailable",
-            None,
-        )
-    })
+    compute
+        .dsg_management_client(observe_during_suspension)
+        .await
+        .map_err(|_| {
+            failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "management_unavailable",
+                None,
+            )
+        })
 }
 
 async fn capabilities(
@@ -276,7 +288,11 @@ async fn cache_observation(
     match client(&compute, &claims, false).await {
         Ok(client) => match client.cache_observation().await {
             Ok(fact) => JsonResponse::success(StatusCode::OK, fact),
-            Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "cache_observation_unavailable", None),
+            Err(_) => failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cache_observation_unavailable",
+                None,
+            ),
         },
         Err(error) => error,
     }
@@ -289,7 +305,11 @@ async fn logical_demand_observation(
     match client(&compute, &claims, false).await {
         Ok(client) => match client.logical_demand_observation().await {
             Ok(fact) => JsonResponse::success(StatusCode::OK, fact),
-            Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "logical_demand_unavailable", None),
+            Err(_) => failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "logical_demand_unavailable",
+                None,
+            ),
         },
         Err(error) => error,
     }
@@ -379,9 +399,16 @@ async fn suspension_drain(
     if claims.authorize_admission(&close, false).is_err() {
         return failure(StatusCode::FORBIDDEN, "wrong_instance_or_epoch", None);
     }
-    match compute.dsg_suspension_drain(&close, claims.issuer_epoch).await {
+    match compute
+        .dsg_suspension_drain(&close, claims.issuer_epoch)
+        .await
+    {
         Ok(fact) => JsonResponse::success(StatusCode::OK, fact),
-        Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "suspension_drain_unconfirmed", None),
+        Err(_) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "suspension_drain_unconfirmed",
+            None,
+        ),
     }
 }
 
@@ -688,4 +715,114 @@ fn failure(code: StatusCode, state: &'static str, key: Option<&DsgOperationKey>)
             key,
         },
     )
+}
+
+async fn lfc_allocation_state(
+    State(compute): State<Arc<ComputeNode>>,
+    Extension(claims): Extension<DsgHttpClaims>,
+) -> Response {
+    match client(&compute, &claims, false).await {
+        Ok(client) => match client.lfc_allocation_state().await {
+            Ok(fact) => JsonResponse::success(StatusCode::OK, fact),
+            Err(_) => failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lfc_state_unconfirmed",
+                None,
+            ),
+        },
+        Err(error) => error,
+    }
+}
+
+async fn lfc_allocate(
+    State(compute): State<Arc<ComputeNode>>,
+    Extension(claims): Extension<DsgHttpClaims>,
+    Json(request): Json<compute_api::dsg_cache_allocation::DsgLfcAllocationRequest>,
+) -> Response {
+    lfc_allocation_call(&compute, &claims, request, false).await
+}
+
+async fn lfc_allocation_status(
+    State(compute): State<Arc<ComputeNode>>,
+    Extension(claims): Extension<DsgHttpClaims>,
+    Json(request): Json<compute_api::dsg_cache_allocation::DsgLfcAllocationRequest>,
+) -> Response {
+    lfc_allocation_call(&compute, &claims, request, true).await
+}
+
+async fn lfc_allocation_acknowledge(
+    State(compute): State<Arc<ComputeNode>>,
+    Extension(claims): Extension<DsgHttpClaims>,
+    Json(request): Json<compute_api::dsg_cache_allocation::DsgLfcAllocationRequest>,
+) -> Response {
+    if request.validate().is_err() {
+        return failure(StatusCode::BAD_REQUEST, "invalid_request", None);
+    }
+    if claims.authorize_key(&request.key, false).is_err() {
+        return failure(StatusCode::FORBIDDEN, "wrong_instance_or_epoch", None);
+    }
+    match client(&compute, &claims, false).await {
+        Ok(client) => match client.acknowledge_lfc_allocation(&request).await {
+            Ok(fact) => JsonResponse::success(StatusCode::OK, fact),
+            Err(_) => failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lfc_acknowledgement_unconfirmed",
+                Some(&request.key),
+            ),
+        },
+        Err(error) => error,
+    }
+}
+
+async fn lfc_allocation_call(
+    compute: &ComputeNode,
+    claims: &DsgHttpClaims,
+    request: compute_api::dsg_cache_allocation::DsgLfcAllocationRequest,
+    query: bool,
+) -> Response {
+    if request.validate().is_err() {
+        return failure(StatusCode::BAD_REQUEST, "invalid_request", None);
+    }
+    if claims.authorize_key(&request.key, !query).is_err() {
+        return failure(StatusCode::FORBIDDEN, "wrong_instance_or_epoch", None);
+    }
+    match client(compute, claims, false).await {
+        Ok(client) => {
+            let result = if query {
+                client.lfc_allocation_status(&request).await
+            } else {
+                client.allocate_lfc(&request).await
+            };
+            match result {
+                Ok(fact) => JsonResponse::success(StatusCode::OK, fact),
+                Err(_) => failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "lfc_allocation_unconfirmed",
+                    Some(&request.key),
+                ),
+            }
+        }
+        Err(error) => error,
+    }
+}
+
+#[cfg(test)]
+#[path = "dsg_cache_allocation_pipeline.rs"]
+mod cache_allocation_pipeline;
+
+async fn provider_cost(
+    State(compute): State<Arc<ComputeNode>>,
+    Extension(claims): Extension<DsgHttpClaims>,
+) -> Response {
+    match client(&compute, &claims, true).await {
+        Ok(client) => match client.provider_cost().await {
+            Ok(fact) => JsonResponse::success(StatusCode::OK, fact),
+            Err(_) => failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_cost_unconfirmed",
+                None,
+            ),
+        },
+        Err(error) => error,
+    }
 }
