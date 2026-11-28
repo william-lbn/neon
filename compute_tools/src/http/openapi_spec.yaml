@@ -116,13 +116,17 @@ paths:
               $ref: "#/components/schemas/ComputeSchemaWithLsn"
       responses:
         200:
-          description: Promote succeeded or wasn't started
+          description: The original promotion completed.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/PromoteState"
+        400:
+          description: Invalid primary spec or WAL LSN.
+        409:
+          description: Promotion admission rejected before the new request could change a role.
         500:
-          description: Promote failed
+          description: An admitted promotion failed. Consult the original operation before taking another action.
           content:
             application/json:
               schema:
@@ -140,9 +144,11 @@ paths:
       operationId: lfcPrewarm
       responses:
         202:
-          description: LFC prewarm started
+          description: LFC prewarm accepted. Read the current prewarm state to observe completion.
+        409:
+          description: Compute is not ready for prewarm or previous prewarm exit is unconfirmed.
         429:
-          description: LFC prewarm ongoing
+          description: A cache task or promotion owns this compute.
     get:
       tags:
         - Prewarm
@@ -173,9 +179,11 @@ paths:
       operationId: lfcOffload
       responses:
         202:
-          description: LFC offload started
+          description: LFC offload accepted. Read the current offload state to observe completion.
+        409:
+          description: Compute is not ready for offload or previous prewarm exit is unconfirmed.
         429:
-          description: LFC offload ongoing
+          description: A cache task or promotion owns this compute.
     get:
       tags:
         - Prewarm

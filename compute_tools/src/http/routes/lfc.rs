@@ -6,7 +6,7 @@ use compute_api::responses::{LfcOffloadState, LfcPrewarmState};
 type Compute = axum::extract::State<std::sync::Arc<crate::compute::ComputeNode>>;
 
 pub(in crate::http) async fn prewarm_state(compute: Compute) -> Json<LfcPrewarmState> {
-    Json(compute.lfc_prewarm_state().await)
+    Json(compute.lfc_prewarm_state())
 }
 
 // Following functions are marked async for axum, as it's more convenient than wrapping these
@@ -29,7 +29,7 @@ pub(in crate::http) async fn prewarm(
         Ok(true) => StatusCode::ACCEPTED.into_response(),
         Ok(false) => JsonResponse::error(
             StatusCode::TOO_MANY_REQUESTS,
-            "Multiple requests for prewarm are not allowed",
+            "A cache task or promotion owns this compute",
         ),
         Err(_) => JsonResponse::error(
             StatusCode::CONFLICT,
@@ -39,13 +39,16 @@ pub(in crate::http) async fn prewarm(
 }
 
 pub(in crate::http) async fn offload(compute: Compute) -> Response {
-    if compute.offload_lfc() {
-        StatusCode::ACCEPTED.into_response()
-    } else {
-        JsonResponse::error(
+    match compute.offload_lfc() {
+        Ok(true) => StatusCode::ACCEPTED.into_response(),
+        Ok(false) => JsonResponse::error(
             StatusCode::TOO_MANY_REQUESTS,
-            "Multiple requests for prewarm offload are not allowed",
-        )
+            "A cache task or promotion owns this compute",
+        ),
+        Err(_) => JsonResponse::error(
+            StatusCode::CONFLICT,
+            "Compute is not ready for LFC offload",
+        ),
     }
 }
 

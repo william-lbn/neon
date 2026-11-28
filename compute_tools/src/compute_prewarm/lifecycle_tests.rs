@@ -2,6 +2,7 @@ use super::*;
 use crate::compute::{ComputeState, ParsedSpec};
 use compute_api::responses::ComputeStatus;
 use std::sync::Condvar;
+use tokio::sync::oneshot;
 
 fn spec() -> ParsedSpec {
     let mut parsed = ParsedSpec::try_from(crate::dsg_roles::tests::fixture()).unwrap();
@@ -16,6 +17,40 @@ fn running() -> ComputeState {
     state.replace_spec(spec());
     state.status = ComputeStatus::Running;
     state
+}
+
+#[tokio::test]
+async fn original_prewarm_driver_completion_is_joined() {
+    let driver = spawn(async { Ok(()) });
+    finish_lfc_connection(driver, LFC_CONTROL_TIMEOUT)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn original_prewarm_driver_timeout_aborts_and_joins() {
+    struct DriverDropped(Option<oneshot::Sender<()>>);
+
+    impl Drop for DriverDropped {
+        fn drop(&mut self) {
+            let _ = self.0.take().unwrap().send(());
+        }
+    }
+
+    let (started, observed_start) = oneshot::channel();
+    let (dropped, mut observed_drop) = oneshot::channel();
+    let driver = spawn(async move {
+        let _witness = DriverDropped(Some(dropped));
+        let _ = started.send(());
+        std::future::pending().await
+    });
+    observed_start.await.unwrap();
+
+    let error = finish_lfc_connection(driver, Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("did not close before its deadline"));
+    observed_drop.try_recv().unwrap();
 }
 
 #[test]
@@ -58,6 +93,138 @@ fn invalid_source_does_not_publish_a_running_task_or_allow_offload() {
         state.lfc_prewarm_state,
         LfcPrewarmState::Failed { .. }
     ));
+    assert!(begin_original_offload(&mut state, OffloadRequest::Manual).is_err());
+    assert!(matches!(state.lfc_offload_state, LfcOffloadState::NotOffloaded));
+}
+
+#[test]
+fn active_prewarm_excludes_manual_and_periodic_offload() {
+    let mut state = running();
+    let (_, original) = begin_original_prewarm(&mut state, None).unwrap().unwrap();
+    for request in [OffloadRequest::Manual, OffloadRequest::Periodic] {
+        assert!(begin_original_offload(&mut state, request).unwrap().is_none());
+    }
+    assert!(matches!(state.lfc_offload_state, LfcOffloadState::NotOffloaded));
+    assert!(!original.is_cancelled());
+}
+
+#[test]
+fn active_offload_excludes_prewarm_and_duplicate_offload() {
+    let mut state = running();
+    let (source, original) = begin_original_offload(&mut state, OffloadRequest::Periodic)
+        .unwrap()
+        .unwrap();
+    assert!(source.url.ends_with("/ep-original/lfc_state"));
+    assert!(begin_original_prewarm(&mut state, None).unwrap().is_none());
+    assert!(begin_original_offload(&mut state, OffloadRequest::Manual)
+        .unwrap()
+        .is_none());
+    assert!(!original.is_cancelled());
+}
+
+#[test]
+fn uncertain_original_exit_blocks_both_operations_after_spec_replacement() {
+    let mut state = running();
+    state.lfc_prewarm_state = LfcPrewarmState::Failed {
+        error: "original exit unconfirmed".into(),
+    };
+    state.lfc_prewarm_exit = OriginalPrewarmExit::unconfirmed_reservation();
+    state.replace_spec(spec());
+    assert!(begin_original_prewarm(&mut state, None).is_err());
+    assert!(begin_original_offload(&mut state, OffloadRequest::Manual).is_err());
+    assert!(begin_original_offload(&mut state, OffloadRequest::Periodic)
+        .unwrap()
+        .is_none());
+}
+
+fn original_witness() -> Arc<OriginalPrewarmWitness> {
+    let mut connection = tokio_postgres::Config::new();
+    connection.user("original-maintenance").dbname("original-db");
+    Arc::new(OriginalPrewarmWitness {
+        ticket: task::Ticket::parse(format!("0000000000000001:{}", "a".repeat(64))).unwrap(),
+        connection,
+    })
+}
+
+#[test]
+fn lost_reservation_reply_keeps_protection_without_a_ticket_to_observe() {
+    let mut exit = OriginalPrewarmExit::unconfirmed_reservation();
+    assert!(exit.begin_observation(Instant::now()).is_none());
+    assert!(!exit.finish_observation(&original_witness(), true));
+    assert!(exit.is_unconfirmed());
+}
+
+#[test]
+fn original_exit_observation_is_single_flight_and_rate_limited() {
+    let original = original_witness();
+    let mut exit = OriginalPrewarmExit::unconfirmed_ticket(original.clone());
+    let now = Instant::now();
+    let observer = exit.begin_observation(now).unwrap();
+    assert!(Arc::ptr_eq(&observer, &original));
+    assert!(exit.begin_observation(now + LFC_CONTROL_TIMEOUT).is_none());
+    assert!(!exit.finish_observation(&original_witness(), true));
+    assert!(!exit.finish_observation(&observer, false));
+    assert!(exit.is_unconfirmed());
+    assert!(exit.begin_observation(now).is_none());
+    let retry = exit.begin_observation(now + LFC_CONTROL_TIMEOUT).unwrap();
+    assert!(Arc::ptr_eq(&retry, &original));
+    assert!(exit.finish_observation(&retry, true));
+    assert!(!exit.is_unconfirmed());
+}
+
+#[test]
+fn original_observer_cannot_clear_a_successor_and_keeps_the_failure_outcome() {
+    let mut state = running();
+    let original = original_witness();
+    let successor = original_witness();
+    let now = Instant::now();
+    state.lfc_prewarm_exit = OriginalPrewarmExit::unconfirmed_ticket(original);
+    let old_observer = state.lfc_prewarm_exit.begin_observation(now).unwrap();
+    state.lfc_prewarm_exit = OriginalPrewarmExit::unconfirmed_ticket(successor.clone());
+    let new_observer = state.lfc_prewarm_exit.begin_observation(now).unwrap();
+    state.lfc_prewarm_state = LfcPrewarmState::Failed { error: "original response lost".into() };
+    state.replace_spec(spec());
+    assert!(!state.lfc_prewarm_exit.finish_observation(&old_observer, true));
+    assert!(state.lfc_prewarm_exit.is_unconfirmed());
+    assert!(Arc::ptr_eq(&new_observer, &successor));
+    assert!(state.lfc_prewarm_exit.finish_observation(&new_observer, true));
+    assert!(!state.lfc_prewarm_exit.is_unconfirmed());
+    assert!(matches!(state.lfc_prewarm_state, LfcPrewarmState::Failed { .. }));
+    assert!(begin_original_prewarm(&mut state, None).unwrap().is_some());
+}
+
+#[test]
+fn periodic_offload_preserves_previous_snapshot_after_quiescent_prewarm_failure() {
+    for outcome in [
+        LfcPrewarmState::Failed { error: "invalid snapshot".into() },
+        LfcPrewarmState::Cancelled,
+    ] {
+        let mut state = running();
+        state.lfc_prewarm_state = outcome;
+        assert!(begin_original_offload(&mut state, OffloadRequest::Periodic)
+            .unwrap()
+            .is_none());
+        assert!(begin_original_offload(&mut state, OffloadRequest::Manual)
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[test]
+fn spec_replacement_cancels_original_offload_and_keeps_its_source() {
+    let mut state = running();
+    let (source, token) = begin_original_offload(&mut state, OffloadRequest::Manual)
+        .unwrap()
+        .unwrap();
+    let mut successor = spec();
+    successor.spec.endpoint_id = Some("ep-successor".into());
+    successor.endpoint_storage_token = Some("successor-storage-token".into());
+    state.replace_spec(successor);
+    assert!(token.is_cancelled());
+    assert!(source.url.ends_with("/ep-original/lfc_state"));
+    assert_eq!(source.token, "isolated-storage-token");
+    assert!(matches!(state.lfc_offload_state, LfcOffloadState::Offloading));
+    assert!(begin_original_prewarm(&mut state, None).unwrap().is_none());
 }
 
 #[test]

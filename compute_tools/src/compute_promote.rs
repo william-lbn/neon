@@ -1,67 +1,138 @@
-use crate::compute::ComputeNode;
+use crate::compute::{ComputeNode, ComputeState, ParsedSpec};
+use crate::compute_prewarm::lfc_task_in_flight;
 use anyhow::{Context, bail};
-use compute_api::responses::{LfcPrewarmState, PromoteConfig, PromoteState};
+use compute_api::responses::{ComputeStatus, PromoteState};
+use compute_api::spec::ComputeMode;
+use ring::digest::{Digest, SHA256, digest};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::time::Instant;
+use tokio::sync::watch;
 use tracing::info;
+use utils::lsn::Lsn;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PromotionTask {
+    request: Digest,
+    outcome: watch::Receiver<PromoteState>,
+}
+
+impl ComputeState {
+    pub(crate) fn promotion_blocks_cache_tasks(&self) -> bool {
+        self.promote_state.as_ref().is_some_and(|task| {
+            matches!(
+                &*task.outcome.borrow(),
+                PromoteState::NotPromoted | PromoteState::Failed { .. }
+            )
+        })
+    }
+}
+
+fn validate_promotion_admission(
+    state: &ComputeState,
+    spec: &ParsedSpec,
+) -> Result<(), &'static str> {
+    let Some(current) = state.pspec.as_ref() else {
+        return Err("compute has no current replica spec");
+    };
+    if state.status != ComputeStatus::Running || current.spec.mode != ComputeMode::Replica {
+        return Err("compute is not a running replica");
+    }
+    if current.tenant_id != spec.tenant_id || current.timeline_id != spec.timeline_id {
+        return Err("promotion spec must use the original tenant and timeline");
+    }
+    if lfc_task_in_flight(state) {
+        return Err("a cache task is still active");
+    }
+    if state.lfc_prewarm_exit.is_unconfirmed() {
+        return Err("original cache task exit is still unconfirmed");
+    }
+    Ok(())
+}
+
+fn order_request_keys(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            let ordered: BTreeMap<_, _> = std::mem::take(fields).into_iter().collect();
+            for (name, mut value) in ordered {
+                order_request_keys(&mut value);
+                fields.insert(name, value);
+            }
+        }
+        Value::Array(entries) => entries.iter_mut().for_each(order_request_keys),
+        _ => {}
+    }
+}
+
+fn promotion_request(spec: &ParsedSpec, lsn: Lsn) -> Result<Digest, serde_json::Error> {
+    let mut value = serde_json::to_value((&spec.spec, lsn))?;
+    order_request_keys(&mut value);
+    Ok(digest(&SHA256, &serde_json::to_vec(&value)?))
+}
 
 impl ComputeNode {
-    /// Returns only when promote fails or succeeds. If http client calling this function
-    /// disconnects, this does not stop promotion, and subsequent calls block until promote finishes.
+    /// Once admitted, promotion survives HTTP disconnects and publishes one outcome.
     /// Called by control plane on secondary after primary endpoint is terminated
     /// Has a failpoint "compute-promotion"
-    pub async fn promote(self: &std::sync::Arc<Self>, cfg: PromoteConfig) -> PromoteState {
-        let this = self.clone();
-        let promote_fn = async move || match this.promote_impl(cfg).await {
-            Ok(state) => state,
-            Err(err) => {
-                tracing::error!(%err, "promoting replica");
-                let error = format!("{err:#}");
-                PromoteState::Failed { error }
+    pub(crate) async fn promote(
+        self: &std::sync::Arc<Self>,
+        new_pspec: ParsedSpec,
+        primary_lsn: Lsn,
+    ) -> Result<PromoteState, &'static str> {
+        let request = promotion_request(&new_pspec, primary_lsn)
+            .map_err(|_| "could not identify the promotion request")?;
+        self.schedule_original_prewarm_observation();
+        let mut task = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(task) = &state.promote_state {
+                if task.request.as_ref() != request.as_ref() {
+                    return Err("another promotion request already owns this compute");
+                }
+                task.outcome.clone()
+            } else {
+                validate_promotion_admission(&state, &new_pspec)?;
+                let (tx, rx) = watch::channel(PromoteState::NotPromoted);
+                state.promote_state = Some(PromotionTask { request, outcome: rx.clone() });
+                let this = self.clone();
+                tokio::spawn(async move {
+                    let outcome = match this.promote_impl(new_pspec, primary_lsn).await {
+                        Ok(state) => state,
+                        Err(err) => {
+                            tracing::error!(%err, "promoting replica");
+                            PromoteState::Failed { error: format!("{err:#}") }
+                        }
+                    };
+                    tx.send_replace(outcome);
+                });
+                rx
             }
         };
-        let start_promotion = || {
-            let (tx, rx) = tokio::sync::watch::channel(PromoteState::NotPromoted);
-            tokio::spawn(async move { tx.send(promote_fn().await) });
-            rx
-        };
-
-        let mut task;
-        // promote_impl locks self.state so we need to unlock it before calling task.changed()
-        {
-            let promote_state = &mut self.state.lock().unwrap().promote_state;
-            task = promote_state.get_or_insert_with(start_promotion).clone()
+        loop {
+            let current = task.borrow_and_update().clone();
+            if !matches!(current, PromoteState::NotPromoted) {
+                return Ok(current);
+            }
+            if task.changed().await.is_err() {
+                return Ok(PromoteState::Failed { error: "promote sender dropped".to_string() });
+            }
         }
-        if task.changed().await.is_err() {
-            let error = "promote sender dropped".to_string();
-            return PromoteState::Failed { error };
-        }
-        task.borrow().clone()
     }
 
-    async fn promote_impl(&self, cfg: PromoteConfig) -> anyhow::Result<PromoteState> {
+    async fn promote_impl(
+        &self,
+        #[allow(unused_mut)] mut new_pspec: ParsedSpec,
+        primary_lsn: Lsn,
+    ) -> anyhow::Result<PromoteState> {
         {
             let state = self.state.lock().unwrap();
-            let mode = &state.pspec.as_ref().unwrap().spec.mode;
-            if *mode != compute_api::spec::ComputeMode::Replica {
-                bail!("compute mode \"{}\" is not replica", mode.to_type_str());
-            }
-            match &state.lfc_prewarm_state {
-                status @ (LfcPrewarmState::NotPrewarmed | LfcPrewarmState::Prewarming) => {
-                    bail!("compute {status}")
-                }
-                LfcPrewarmState::Failed { error } => {
-                    tracing::warn!(%error, "compute prewarm failed")
-                }
-                _ => {}
-            }
+            validate_promotion_admission(&state, &new_pspec).map_err(anyhow::Error::msg)?;
         }
-
-        let client = ComputeNode::get_maintenance_client(&self.tokio_conn_conf)
+        let config = self.get_tokio_conn_conf(Some("compute_ctl:promote"));
+        let client = ComputeNode::get_maintenance_client(&config)
             .await
             .context("connecting to postgres")?;
         let mut now = Instant::now();
 
-        let primary_lsn = cfg.wal_flush_lsn;
         let mut standby_lsn = utils::lsn::Lsn::INVALID;
         const RETRIES: i32 = 20;
         for i in 0..=RETRIES {
@@ -69,8 +140,8 @@ impl ComputeNode {
                 .query_one("SELECT pg_catalog.pg_last_wal_replay_lsn()", &[])
                 .await
                 .context("getting last replay lsn")?;
-            let lsn: u64 = row.get::<usize, postgres_types::PgLsn>(0).into();
-            standby_lsn = lsn.into();
+            let replay = row.try_get::<_, Option<postgres_types::PgLsn>>(0)?;
+            standby_lsn = replay.map_or(Lsn::INVALID, |lsn| Lsn(lsn.into()));
             if standby_lsn >= primary_lsn {
                 break;
             }
@@ -86,7 +157,7 @@ impl ComputeNode {
         // using $1 doesn't work with ALTER SYSTEM SET
         let safekeepers_sql = format!(
             "ALTER SYSTEM SET neon.safekeepers='{}'",
-            cfg.spec.safekeeper_connstrings.join(",")
+            new_pspec.spec.safekeeper_connstrings.join(",")
         );
         client
             .query(&safekeepers_sql, &[])
@@ -127,9 +198,6 @@ impl ComputeNode {
             bail!("replica in read only mode after promotion");
         }
 
-        // Already checked validity in http handler
-        #[allow(unused_mut)]
-        let mut new_pspec = crate::compute::ParsedSpec::try_from(cfg.spec).expect("invalid spec");
         {
             let mut state = self.state.lock().unwrap();
 
@@ -169,5 +237,89 @@ impl ComputeNode {
             pg_promote_time_ms,
             reconfigure_time_ms,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compute_api::responses::{LfcOffloadState, LfcPrewarmState};
+
+    fn replica() -> (ComputeState, ParsedSpec) {
+        let mut primary = ParsedSpec::try_from(crate::dsg_roles::tests::fixture()).unwrap();
+        primary.spec.mode = ComputeMode::Primary;
+        let mut current = primary.clone();
+        current.spec.mode = ComputeMode::Replica;
+        let mut state = ComputeState::new();
+        state.replace_spec(current);
+        state.status = ComputeStatus::Running;
+        (state, primary)
+    }
+
+    #[test]
+    fn cold_or_terminal_cache_does_not_prevent_promotion() {
+        let (mut state, spec) = replica();
+        validate_promotion_admission(&state, &spec).unwrap();
+        state.lfc_prewarm_state = LfcPrewarmState::Failed {
+            error: "invalid cache metadata".into(),
+        };
+        validate_promotion_admission(&state, &spec).unwrap();
+    }
+
+    #[test]
+    fn cache_conflicts_do_not_spend_promotion_admission() {
+        let (mut state, spec) = replica();
+        state.lfc_prewarm_state = LfcPrewarmState::Prewarming;
+        assert!(validate_promotion_admission(&state, &spec).is_err());
+        state.lfc_prewarm_state = LfcPrewarmState::Cancelled;
+        state.lfc_offload_state = LfcOffloadState::Offloading;
+        assert!(validate_promotion_admission(&state, &spec).is_err());
+        state.lfc_offload_state = LfcOffloadState::Skipped;
+        state.lfc_prewarm_exit = crate::compute_prewarm::OriginalPrewarmExit::unconfirmed_reservation();
+        assert!(validate_promotion_admission(&state, &spec).is_err());
+        assert!(state.promote_state.is_none());
+        state.lfc_prewarm_exit = crate::compute_prewarm::OriginalPrewarmExit::default();
+        validate_promotion_admission(&state, &spec).unwrap();
+    }
+
+    #[test]
+    fn original_scope_and_request_identity_are_bound() {
+        let (state, spec) = replica();
+        let initial = promotion_request(&spec, Lsn(8)).unwrap();
+        let replay = promotion_request(&spec, Lsn(8)).unwrap();
+        assert_eq!(initial.as_ref(), replay.as_ref());
+        assert_ne!(initial.as_ref(), promotion_request(&spec, Lsn(16)).unwrap().as_ref());
+
+        let mut mismatched = spec.clone();
+        mismatched.spec.endpoint_id = Some("another-endpoint".into());
+        assert_ne!(initial.as_ref(), promotion_request(&mismatched, Lsn(8)).unwrap().as_ref());
+        mismatched.timeline_id = "ffffffffffffffffffffffffffffffff".parse().unwrap();
+        assert!(validate_promotion_admission(&state, &mismatched).is_err());
+    }
+
+    #[test]
+    fn promotion_request_orders_nested_keys_and_keeps_array_order() {
+        let mut value: Value = serde_json::from_str(r#"{"z":0,"a":[{"q":1,"b":2},3,1]}"#).unwrap();
+        order_request_keys(&mut value);
+        assert_eq!(value.to_string(), r#"{"a":[{"b":2,"q":1},3,1],"z":0}"#);
+    }
+
+    #[test]
+    fn admitted_promotion_blocks_cache_until_a_successful_terminal_result() {
+        let (mut state, spec) = replica();
+        let (tx, outcome) = watch::channel(PromoteState::NotPromoted);
+        state.promote_state = Some(PromotionTask {
+            request: promotion_request(&spec, Lsn(8)).unwrap(),
+            outcome,
+        });
+        assert!(state.promotion_blocks_cache_tasks());
+        tx.send_replace(PromoteState::Failed { error: "original state unknown".into() });
+        assert!(state.promotion_blocks_cache_tasks());
+        tx.send_replace(PromoteState::Completed {
+            lsn_wait_time_ms: 1,
+            pg_promote_time_ms: 1,
+            reconfigure_time_ms: 1,
+        });
+        assert!(!state.promotion_blocks_cache_tasks());
     }
 }

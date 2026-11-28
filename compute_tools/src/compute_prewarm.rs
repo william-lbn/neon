@@ -5,9 +5,9 @@ use compute_api::responses::LfcOffloadState;
 use compute_api::responses::LfcPrewarmState;
 use http::StatusCode;
 use reqwest::Client;
-use std::mem::replace;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
 use tokio::{io::AsyncReadExt, select, spawn};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -25,6 +25,117 @@ struct EndpointStoragePair {
 }
 
 const KEY: &str = "lfc_state";
+const LFC_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct OriginalPrewarmWitness {
+    ticket: task::Ticket,
+    connection: tokio_postgres::Config,
+}
+
+#[derive(Clone)]
+enum PendingPrewarmExit {
+    Reservation,
+    Ticket {
+        witness: Arc<OriginalPrewarmWitness>,
+        last_observation: Option<Instant>,
+        observing: bool,
+    },
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct OriginalPrewarmExit(Option<PendingPrewarmExit>);
+
+impl std::fmt::Debug for OriginalPrewarmExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match &self.0 {
+            None => "NoPendingPrewarmExit",
+            Some(PendingPrewarmExit::Reservation) => "PendingPrewarmReservation",
+            Some(PendingPrewarmExit::Ticket { .. }) => "PendingPrewarmTicket",
+        })
+    }
+}
+
+impl OriginalPrewarmExit {
+    pub(crate) fn unconfirmed_reservation() -> Self {
+        Self(Some(PendingPrewarmExit::Reservation))
+    }
+
+    fn unconfirmed_ticket(witness: Arc<OriginalPrewarmWitness>) -> Self {
+        Self(Some(PendingPrewarmExit::Ticket {
+            witness,
+            last_observation: None,
+            observing: false,
+        }))
+    }
+
+    pub(crate) fn is_unconfirmed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn begin_observation(&mut self, now: Instant) -> Option<Arc<OriginalPrewarmWitness>> {
+        let Some(PendingPrewarmExit::Ticket {
+            witness,
+            last_observation,
+            observing,
+        }) = &mut self.0
+        else {
+            return None;
+        };
+        if *observing
+            || last_observation.is_some_and(|last| {
+                now.saturating_duration_since(last) < LFC_CONTROL_TIMEOUT
+            })
+        {
+            return None;
+        }
+        *last_observation = Some(now);
+        *observing = true;
+        Some(witness.clone())
+    }
+
+    fn finish_observation(&mut self, owner: &Arc<OriginalPrewarmWitness>, quiescent: bool) -> bool {
+        let Some(PendingPrewarmExit::Ticket { witness, observing, .. }) = &mut self.0 else {
+            return false;
+        };
+        if !*observing || !Arc::ptr_eq(owner, witness) {
+            return false;
+        }
+        if quiescent {
+            self.0 = None;
+        } else {
+            *observing = false;
+        }
+        quiescent
+    }
+}
+
+async fn observe_original_prewarm_exit(witness: &OriginalPrewarmWitness) -> Result<()> {
+    let mut config = witness.connection.clone();
+    config.application_name("compute_ctl:lfc_prewarm_observe");
+    let (client, connection) = tokio::time::timeout(
+        LFC_CONTROL_TIMEOUT,
+        config.connect(tokio_postgres::NoTls),
+    )
+    .await
+    .context("waiting to open the original LFC observation connection")?
+    .context("opening the original LFC observation connection")?;
+    let driver = spawn(connection);
+    let outcome = async {
+        let row = tokio::time::timeout(
+            LFC_CONTROL_TIMEOUT,
+            client.query_one(
+                "SELECT neon.get_prewarm_task($1)::text",
+                &[&witness.ticket.as_str()],
+            ),
+        )
+        .await
+        .context("waiting for original LFC exit evidence")?
+        .context("reading original LFC exit evidence")?;
+        task::Receipt::parse(row.try_get::<_, &str>(0)?, &witness.ticket)?.require_quiescent()
+    }
+    .await;
+    finish_lfc_query(client, driver, outcome).await
+}
 
 // 只撤销尚未开始资源的原预约；已运行/未知任务由原管理器收尾。
 async fn abandon_original_prewarm(
@@ -32,7 +143,7 @@ async fn abandon_original_prewarm(
     ticket: &task::Ticket,
 ) -> Result<task::Receipt> {
     let row = tokio::time::timeout(
-        Duration::from_secs(5),
+        LFC_CONTROL_TIMEOUT,
         client.query_one(
             "SELECT neon.abandon_prewarm_task($1)::text",
             &[&ticket.as_str()],
@@ -42,6 +153,41 @@ async fn abandon_original_prewarm(
     .context("waiting for original LFC task exit observation")?
     .context("reading original LFC task exit observation")?;
     task::Receipt::parse(row.try_get::<_, &str>(0)?, ticket)
+}
+
+async fn finish_lfc_connection(
+    mut driver: JoinHandle<std::result::Result<(), tokio_postgres::Error>>,
+    close_timeout: Duration,
+) -> Result<()> {
+    match tokio::time::timeout(close_timeout, &mut driver).await {
+        Ok(outcome) => outcome
+            .context("joining original LFC connection driver")?
+            .context("closing original LFC connection"),
+        Err(_) => {
+            driver.abort();
+            let _ = driver.await;
+            bail!("original LFC connection did not close before its deadline");
+        }
+    }
+}
+
+async fn finish_lfc_query<T>(
+    client: tokio_postgres::Client,
+    driver: JoinHandle<std::result::Result<(), tokio_postgres::Error>>,
+    outcome: Result<T>,
+) -> Result<T> {
+    drop(client);
+    let close = finish_lfc_connection(driver, LFC_CONTROL_TIMEOUT).await;
+    match (outcome, close) {
+        (outcome, Ok(())) => outcome,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(close_error)) => Err(error.context(format!("{close_error:#}"))),
+    }
+}
+
+pub(crate) fn lfc_task_in_flight(state: &crate::compute::ComputeState) -> bool {
+    matches!(state.lfc_prewarm_state, LfcPrewarmState::Prewarming)
+        || matches!(state.lfc_offload_state, LfcOffloadState::Offloading)
 }
 
 impl EndpointStoragePair {
@@ -76,13 +222,17 @@ fn begin_original_prewarm(
     state: &mut crate::compute::ComputeState,
     from_endpoint: Option<String>,
 ) -> Result<Option<(EndpointStoragePair, CancellationToken)>> {
+    if lfc_task_in_flight(state) || state.promotion_blocks_cache_tasks() {
+        return Ok(None);
+    }
     anyhow::ensure!(
         state.status == compute_api::responses::ComputeStatus::Running,
         "compute is not running for LFC prewarm"
     );
-    if matches!(state.lfc_prewarm_state, LfcPrewarmState::Prewarming) {
-        return Ok(None);
-    }
+    anyhow::ensure!(
+        !state.lfc_prewarm_exit.is_unconfirmed(),
+        "original LFC prewarm task exit remains unconfirmed"
+    );
     let spec = state
         .pspec
         .as_ref()
@@ -118,8 +268,48 @@ fn finish_original_prewarm(state: &mut crate::compute::ComputeState, result: Lfc
     };
 }
 
+#[derive(PartialEq)]
+enum OffloadRequest {
+    Manual,
+    Periodic,
+}
+
+fn begin_original_offload(
+    state: &mut crate::compute::ComputeState,
+    request: OffloadRequest,
+) -> Result<Option<(EndpointStoragePair, CancellationToken)>> {
+    if lfc_task_in_flight(state) || state.promotion_blocks_cache_tasks() {
+        return Ok(None);
+    }
+    let running = state.status == compute_api::responses::ComputeStatus::Running;
+    if request == OffloadRequest::Periodic
+        && (!running
+            || state.lfc_prewarm_exit.is_unconfirmed()
+            || !matches!(
+                state.lfc_prewarm_state,
+                LfcPrewarmState::NotPrewarmed
+                    | LfcPrewarmState::Completed { .. }
+                    | LfcPrewarmState::Skipped
+            ))
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(running, "compute is not running for LFC offload");
+    anyhow::ensure!(
+        !state.lfc_prewarm_exit.is_unconfirmed(),
+        "original LFC prewarm task exit remains unconfirmed"
+    );
+    let spec = state.pspec.as_ref().context("original compute spec is missing")?;
+    let source = EndpointStoragePair::from_spec_and_endpoint(spec, None)?;
+    let token = CancellationToken::new();
+    state.lfc_offload_token = token.clone();
+    state.lfc_offload_state = LfcOffloadState::Offloading;
+    Ok(Some((source, token)))
+}
+
 impl ComputeNode {
-    pub async fn lfc_prewarm_state(&self) -> LfcPrewarmState {
+    pub fn lfc_prewarm_state(self: &Arc<Self>) -> LfcPrewarmState {
+        self.schedule_original_prewarm_observation();
         self.state.lock().unwrap().lfc_prewarm_state.clone()
     }
 
@@ -127,18 +317,26 @@ impl ComputeNode {
         self.state.lock().unwrap().lfc_offload_state.clone()
     }
 
-    /// If there is a prewarm request ongoing, return `false`, `true` otherwise.
+    /// Returns false if another LFC operation is in flight.
     /// Has a failpoint "compute-prewarm"
     pub fn prewarm_lfc(self: &Arc<Self>, from_endpoint: Option<String>) -> Result<bool> {
-        let original = begin_original_prewarm(&mut self.state.lock().unwrap(), from_endpoint)?;
-        let Some((source, token)) = original else {
-            return Ok(false);
+        self.schedule_original_prewarm_observation();
+        let (source, token, connection_config) = {
+            let mut state = self.state.lock().unwrap();
+            let Some((source, token)) = begin_original_prewarm(&mut state, from_endpoint)? else {
+                return Ok(false);
+            };
+            // Capture the original connection configuration before the task is scheduled.
+            let connection_config = self.get_tokio_conn_conf(Some("compute_ctl:lfc_prewarm"));
+            (source, token, connection_config)
         };
         crate::metrics::LFC_PREWARMS.inc();
 
         let this = self.clone();
         spawn(async move {
-            let prewarm_state = match this.prewarm_impl(source, token).await {
+            let mut exit = OriginalPrewarmExit::default();
+            let prewarm_state = match Self::prewarm_impl(source, token, connection_config, &mut exit).await
+            {
                 Ok(state) => state,
                 Err(err) => {
                     crate::metrics::LFC_PREWARM_ERRORS.inc();
@@ -148,39 +346,66 @@ impl ComputeNode {
                 }
             };
 
-            finish_original_prewarm(&mut this.state.lock().unwrap(), prewarm_state);
+            {
+                let mut state = this.state.lock().unwrap();
+                state.lfc_prewarm_exit = exit;
+                finish_original_prewarm(&mut state, prewarm_state);
+            }
+            this.schedule_original_prewarm_observation();
         });
         Ok(true)
     }
 
-    /// from_endpoint: None for endpoint managed by this compute_ctl
-    fn endpoint_storage_pair(&self, from_endpoint: Option<String>) -> Result<EndpointStoragePair> {
-        let state = self.state.lock().unwrap();
-        EndpointStoragePair::from_spec_and_endpoint(state.pspec.as_ref().unwrap(), from_endpoint)
+    pub(crate) fn schedule_original_prewarm_observation(self: &Arc<Self>) {
+        let witness = self.state.lock().unwrap().lfc_prewarm_exit.begin_observation(Instant::now());
+        let Some(witness) = witness else { return };
+        let this = self.clone();
+        spawn(async move {
+            let quiescent = observe_original_prewarm_exit(&witness).await.is_ok();
+            let reconciled = this.state.lock().unwrap().lfc_prewarm_exit.finish_observation(&witness, quiescent);
+            if reconciled {
+                info!("confirmed exit of the original LFC prewarm task");
+            }
+        });
     }
 
     /// Request LFC state from endpoint storage and load corresponding pages into Postgres.
     async fn prewarm_impl(
-        &self,
         source: EndpointStoragePair,
         token: CancellationToken,
+        connection_config: tokio_postgres::Config,
+        exit: &mut OriginalPrewarmExit,
+    ) -> Result<LfcPrewarmState> {
+        #[cfg(feature = "testing")]
+        fail::fail_point!("compute-prewarm", |_| bail!("compute-prewarm failpoint"));
+
+        // Optional prewarm uses the original compute connection and its own driver.
+        let (client, connection) = select! {
+            biased;
+            _ = token.cancelled() => return Ok(LfcPrewarmState::Cancelled),
+            connection = connection_config.connect(tokio_postgres::NoTls) => connection,
+        }
+        .context("connecting to postgres for original LFC prewarm")?;
+        let driver = spawn(connection);
+        let outcome = Self::prewarm_with_client(&client, source, token, connection_config, exit).await;
+        finish_lfc_query(client, driver, outcome).await
+    }
+
+    async fn prewarm_with_client(
+        client: &tokio_postgres::Client,
+        source: EndpointStoragePair,
+        token: CancellationToken,
+        connection_config: tokio_postgres::Config,
+        exit: &mut OriginalPrewarmExit,
     ) -> Result<LfcPrewarmState> {
         let EndpointStoragePair {
             url,
             token: storage_token,
         } = source;
 
-        #[cfg(feature = "testing")]
-        fail::fail_point!("compute-prewarm", |_| bail!("compute-prewarm failpoint"));
-
         // 先从原维护连接读取原生格式/启动缓存包络，不能让未限额清单先进入
         // Compute内存。旧扩展没有该统计时只跳过可选预热，不试探无限旧路径。
         // 后续使用同一PG连接；原SQL仍负责格式、容量和合法页面读取的校验。
-        let client = select! {
-            _ = token.cancelled() => return Ok(LfcPrewarmState::Cancelled),
-            client = ComputeNode::get_maintenance_client(&self.tokio_conn_conf) => client,
-        }
-        .context("connecting to postgres for LFC metadata bound")?;
         let rows = select! {
             _ = token.cancelled() => return Ok(LfcPrewarmState::Cancelled),
             rows = client.query(
@@ -281,18 +506,26 @@ impl ComputeNode {
             return Ok(LfcPrewarmState::Cancelled);
         }
 
+        // The reservation may have executed even if its reply is lost.
+        *exit = OriginalPrewarmExit::unconfirmed_reservation();
         let reservation = tokio::time::timeout(
-            Duration::from_secs(5),
+            LFC_CONTROL_TIMEOUT,
             client.query_one("SELECT neon.begin_prewarm_task()", &[]),
         )
         .await
         .context("waiting for original LFC task reservation")?
         .context("reserving original LFC prewarm task")?;
-        let ticket = task::Ticket::parse(reservation.try_get(0)?)?;
+        let witness = Arc::new(OriginalPrewarmWitness {
+            ticket: task::Ticket::parse(reservation.try_get(0)?)?,
+            connection: connection_config,
+        });
+        let ticket = &witness.ticket;
+        *exit = OriginalPrewarmExit::unconfirmed_ticket(witness.clone());
         if token.is_cancelled() {
-            abandon_original_prewarm(&client, &ticket)
+            abandon_original_prewarm(client, ticket)
                 .await?
                 .require_quiescent()?;
+            *exit = OriginalPrewarmExit::default();
             return Ok(LfcPrewarmState::Cancelled);
         }
         let params: &[&(dyn postgres_types::ToSql + Sync)] = &[&uncompressed, &ticket.as_str()];
@@ -306,7 +539,7 @@ impl ComputeNode {
             biased;
             result = &mut query => {
                 let row = result.context("loading original LFC state into postgres")?;
-                task::Receipt::parse(row.try_get::<_, &str>(0)?, &ticket)?
+                task::Receipt::parse(row.try_get::<_, &str>(0)?, ticket)?
             }
             _ = token.cancelled() => {
                 let deadline = tokio::time::sleep(Duration::from_secs(10));
@@ -334,23 +567,25 @@ impl ComputeNode {
                 // 将 CancelRequest 或 QUERY_CANCELED 单独作为“已完全取消”。
                 match result {
                     Ok(row) => {
-                        task::Receipt::parse(row.try_get::<_, &str>(0)?, &ticket)?.require_quiescent()?;
+                        task::Receipt::parse(row.try_get::<_, &str>(0)?, ticket)?.require_quiescent()?;
                     }
                     Err(err) if err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) => {
-                        abandon_original_prewarm(&client, &ticket).await?.require_quiescent()?;
+                        abandon_original_prewarm(client, ticket).await?.require_quiescent()?;
                     }
                     Err(err) => {
                         return Err(err).context("waiting for original LFC prewarm after cancellation");
                     }
                 }
+                *exit = OriginalPrewarmExit::default();
                 return Ok(LfcPrewarmState::Cancelled);
             }
         };
         let prewarm_time_ms = now.elapsed().as_millis() as u32;
+        receipt.require_quiescent()?;
+        *exit = OriginalPrewarmExit::default();
         // 原查询与配置取消可以同时就绪。只能在原回执已确认退出后报告取消，
         // 不能把旧配置的 Completed 发布为新配置的预热结果。
         if token.is_cancelled() {
-            receipt.require_quiescent()?;
             return Ok(LfcPrewarmState::Cancelled);
         }
         let Some((total, prewarmed, skipped)) = receipt.completion()? else {
@@ -367,38 +602,43 @@ impl ComputeNode {
         })
     }
 
-    /// If offload request is ongoing, return false, true otherwise
-    pub fn offload_lfc(self: &Arc<Self>) -> bool {
-        {
-            let state = &mut self.state.lock().unwrap().lfc_offload_state;
-            if matches!(
-                replace(state, LfcOffloadState::Offloading),
-                LfcOffloadState::Offloading
-            ) {
-                return false;
-            }
-        }
-        let cloned = self.clone();
-        spawn(async move { cloned.offload_lfc_with_state_update().await });
-        true
+    /// Returns false if another LFC operation is in flight.
+    pub fn offload_lfc(self: &Arc<Self>) -> Result<bool> {
+        self.schedule_lfc_offload(OffloadRequest::Manual)
     }
 
-    pub async fn offload_lfc_async(self: &Arc<Self>) {
-        {
-            let state = &mut self.state.lock().unwrap().lfc_offload_state;
-            if matches!(
-                replace(state, LfcOffloadState::Offloading),
-                LfcOffloadState::Offloading
-            ) {
-                return;
-            }
+    pub(crate) fn offload_lfc_periodic(self: &Arc<Self>) {
+        if let Err(error) = self.schedule_lfc_offload(OffloadRequest::Periodic) {
+            warn!(%error, "could not schedule periodic LFC offload");
         }
-        self.offload_lfc_with_state_update().await
     }
 
-    async fn offload_lfc_with_state_update(&self) {
+    fn schedule_lfc_offload(self: &Arc<Self>, request: OffloadRequest) -> Result<bool> {
+        self.schedule_original_prewarm_observation();
+        let (source, token, connection_config) = {
+            let mut state = self.state.lock().unwrap();
+            let Some((source, token)) = begin_original_offload(&mut state, request)? else {
+                return Ok(false);
+            };
+            let connection_config = self.get_tokio_conn_conf(Some("compute_ctl:lfc_offload"));
+            (source, token, connection_config)
+        };
+        let node = self.clone();
+        spawn(async move {
+            node.offload_lfc_with_state_update(source, token, connection_config)
+                .await;
+        });
+        Ok(true)
+    }
+
+    async fn offload_lfc_with_state_update(
+        &self,
+        source: EndpointStoragePair,
+        token: CancellationToken,
+        connection_config: tokio_postgres::Config,
+    ) {
         crate::metrics::LFC_OFFLOADS.inc();
-        let state = match self.offload_lfc_impl().await {
+        let state = match Self::offload_lfc_impl(source, token, connection_config).await {
             Ok(state) => state,
             Err(err) => {
                 crate::metrics::LFC_OFFLOAD_ERRORS.inc();
@@ -410,17 +650,36 @@ impl ComputeNode {
         self.state.lock().unwrap().lfc_offload_state = state;
     }
 
-    async fn offload_lfc_impl(&self) -> Result<LfcOffloadState> {
-        let EndpointStoragePair { url, token } = self.endpoint_storage_pair(None)?;
+    async fn offload_lfc_impl(
+        source: EndpointStoragePair,
+        token: CancellationToken,
+        connection_config: tokio_postgres::Config,
+    ) -> Result<LfcOffloadState> {
+        let EndpointStoragePair { url, token: storage_token } = source;
         info!(%url, "requesting LFC state from Postgres");
 
         let mut now = Instant::now();
-        let row = ComputeNode::get_maintenance_client(&self.tokio_conn_conf)
-            .await
-            .context("connecting to postgres")?
-            .query_one("select neon.get_local_cache_state()", &[])
-            .await
-            .context("querying LFC state")?;
+        let (client, connection) = select! {
+            biased;
+            _ = token.cancelled() => return Ok(LfcOffloadState::Skipped),
+            connection = connection_config.connect(tokio_postgres::NoTls) => connection,
+        }
+        .context("connecting to postgres for original LFC offload")?;
+        let driver = spawn(connection);
+        let outcome = if token.is_cancelled() {
+            Ok(None)
+        } else {
+            // PostgreSQL holds the native heavy window through backend cleanup.
+            // Keep the dispatched export query attached through configuration changes.
+            client
+                .query_one("select neon.get_local_cache_state()", &[])
+                .await
+                .context("querying original LFC state")
+                .map(Some)
+        };
+        let Some(row) = finish_lfc_query(client, driver, outcome).await? else {
+            return Ok(LfcOffloadState::Skipped);
+        };
         let state = row
             .try_get::<usize, Option<&[u8]>>(0)
             .context("deserializing LFC state")?;
@@ -432,17 +691,23 @@ impl ComputeNode {
         now = Instant::now();
 
         let mut compressed = Vec::new();
-        ZstdEncoder::new(state)
-            .read_to_end(&mut compressed)
-            .await
-            .context("compressing LFC state")?;
+        let mut encoder = ZstdEncoder::new(state);
+        select! {
+            biased;
+            _ = token.cancelled() => return Ok(LfcOffloadState::Skipped),
+            result = encoder.read_to_end(&mut compressed) => result.context("compressing LFC state")?,
+        };
         let compress_time_ms = now.elapsed().as_millis() as u32;
         now = Instant::now();
 
         let compressed_len = compressed.len();
         info!(%url, "downloaded LFC state, compressed size {compressed_len}");
 
-        let request = Client::new().put(url).bearer_auth(token).body(compressed);
+        if token.is_cancelled() {
+            return Ok(LfcOffloadState::Skipped);
+        }
+        // Keep ownership through the original PUT outcome once publication is admitted.
+        let request = Client::new().put(url).bearer_auth(storage_token).body(compressed);
         let response = request
             .send()
             .await

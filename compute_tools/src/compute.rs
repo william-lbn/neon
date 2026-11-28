@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use compute_api::privilege::Privilege;
 use compute_api::responses::{
     ComputeConfig, ComputeCtlConfig, ComputeMetrics, ComputeStatus, LfcOffloadState,
-    LfcPrewarmState, PromoteState, TlsConfig,
+    LfcPrewarmState, TlsConfig,
 };
 use compute_api::spec::{
     ComputeAudit, ComputeFeature, ComputeMode, ComputeSpec, ExtVersion, GenericOption,
@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use std::{env, fs};
-use tokio::{spawn, sync::watch, task::JoinHandle, time};
+use tokio::{spawn, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info, instrument, warn};
 use url::Url;
@@ -221,12 +221,14 @@ pub struct ComputeState {
 
     pub lfc_prewarm_state: LfcPrewarmState,
     pub lfc_prewarm_token: CancellationToken,
+    pub(crate) lfc_prewarm_exit: crate::compute_prewarm::OriginalPrewarmExit,
     pub lfc_offload_state: LfcOffloadState,
+    pub(crate) lfc_offload_token: CancellationToken,
 
     /// WAL flush LSN that is set after terminating Postgres and syncing safekeepers if
     /// mode == ComputeMode::Primary. None otherwise
     pub terminate_flush_lsn: Option<Lsn>,
-    pub promote_state: Option<watch::Receiver<PromoteState>>,
+    pub(crate) promote_state: Option<crate::compute_promote::PromotionTask>,
 
     pub metrics: ComputeMetrics,
 }
@@ -247,12 +249,15 @@ impl ComputeState {
             terminate_flush_lsn: None,
             promote_state: None,
             lfc_prewarm_token: CancellationToken::new(),
+            lfc_prewarm_exit: crate::compute_prewarm::OriginalPrewarmExit::default(),
+            lfc_offload_token: CancellationToken::new(),
         }
     }
 
     /// 配置、刷新、晋升均经此入口替换来源；保留原预热状态直到其退出回执。
     pub(crate) fn replace_spec(&mut self, pspec: ParsedSpec) {
         self.lfc_prewarm_token.cancel();
+        self.lfc_offload_token.cancel();
         self.pspec = Some(pspec);
     }
 
@@ -260,6 +265,7 @@ impl ComputeState {
         if status != ComputeStatus::Running {
             // 发出取消不表示资源已退出，不改成 Cancelled 或允许后继覆盖。
             self.lfc_prewarm_token.cancel();
+            self.lfc_offload_token.cancel();
         }
         let prev = self.status;
         info!("Changing compute status from {} to {}", prev, status);
@@ -3208,22 +3214,8 @@ LIMIT 100",
             loop {
                 interval.tick().await;
 
-                let prewarm_state = this.state.lock().unwrap().lfc_prewarm_state.clone();
-                // Do not offload LFC state if we are currently prewarming or any issue occurred.
-                // If we'd do that, we might override the LFC state in endpoint storage with some
-                // incomplete state. Imagine a situation:
-                // 1. Endpoint started with `autoprewarm: true`
-                // 2. While prewarming is not completed, we upload the new incomplete state
-                // 3. Compute gets interrupted and restarts
-                // 4. We start again and try to prewarm with the state from 2. instead of the previous complete state
-                if matches!(
-                    prewarm_state,
-                    LfcPrewarmState::Completed { .. }
-                        | LfcPrewarmState::NotPrewarmed
-                        | LfcPrewarmState::Skipped
-                ) {
-                    this.offload_lfc_async().await;
-                }
+                // Timer replacement does not abort an admitted offload task.
+                this.offload_lfc_periodic();
             }
         });
         *self.lfc_offload_task.lock().unwrap() = Some(handle);

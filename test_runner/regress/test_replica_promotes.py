@@ -36,6 +36,7 @@ def get_lsn_triple(cur: Cursor) -> tuple[str, str, str]:
 
 class PromoteMethod(StrEnum):
     COMPUTE_CTL = "compute-ctl"
+    COMPUTE_CTL_COLD = "compute-ctl-cold"
     POSTGRES = "postgres"
 
 
@@ -97,12 +98,15 @@ def test_replica_promote(neon_simple_env: NeonEnv, method: PromoteMethod):
     # Reconnect to the secondary to make sure we get a read-write connection
     promo_conn = secondary.connect()
     promo_cur = promo_conn.cursor()
-    if method == PromoteMethod.COMPUTE_CTL:
+    if method in (PromoteMethod.COMPUTE_CTL, PromoteMethod.COMPUTE_CTL_COLD):
         client = secondary.http_client()
-        client.prewarm_lfc(primary_endpoint_id)
+        if method == PromoteMethod.COMPUTE_CTL:
+            client.prewarm_lfc(primary_endpoint_id)
         assert (lsn := primary.terminate_flush_lsn)
         promote_spec = {"spec": primary_spec, "wal_flush_lsn": str(lsn)}
         assert client.promote(promote_spec)["status"] == "completed"
+        if method == PromoteMethod.COMPUTE_CTL_COLD:
+            assert client.promote(promote_spec)["status"] == "completed"
     else:
         promo_cur.execute(f"alter system set neon.safekeepers='{safekeepers}'")
         promo_cur.execute("select pg_reload_conf()")
