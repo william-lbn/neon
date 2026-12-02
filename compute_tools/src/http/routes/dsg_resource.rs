@@ -74,6 +74,11 @@ pub(super) async fn proxy(
             return deny(StatusCode::FORBIDDEN);
         }
     }
+    if parts.uri.path() == "/dsg/v1/resource/migration-idle"
+        && (parts.method != http::Method::GET || !body.is_empty())
+    {
+        return deny(StatusCode::BAD_REQUEST);
+    }
     let result = tokio::time::timeout(
         Duration::from_secs(20),
         forward(SOCKET, parts.method, parts.uri.path(), bearer, body),
@@ -106,6 +111,7 @@ async fn forward(
         }
     }
     let _abort = Abort(task);
+    let migration_idle = method == http::Method::GET && path == "/dsg/v1/resource/migration-idle";
     let request = Request::builder()
         .method(method)
         .uri(path)
@@ -118,7 +124,8 @@ async fn forward(
     // 只接受root服务约定的状态和限长JSON；不转发Location/cookies/任意header，
     // 不追踪重定向，不让来自root故障页的敏感内容流入外部日志。
     anyhow::ensure!(
-        [200, 400, 401, 403, 404, 409].contains(&response.status().as_u16()),
+        [200, 400, 401, 403, 404, 409].contains(&response.status().as_u16())
+            || (migration_idle && response.status() == StatusCode::NOT_IMPLEMENTED),
         "resource response unconfirmed"
     );
     anyhow::ensure!(
@@ -147,6 +154,52 @@ async fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn migration_idle_preserves_the_original_get_and_unsupported_status() {
+        for (route, status, accepted) in [
+            ("/dsg/v1/resource/migration-idle", 200, true),
+            ("/dsg/v1/resource/migration-idle", 409, true),
+            ("/dsg/v1/resource/migration-idle", 501, true),
+            ("/dsg/v1/resource/state", 501, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("guard.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        hyper::service::service_fn(move |r: Request<hyper::body::Incoming>| async move {
+                            assert_eq!(r.uri(), route);
+                            assert_eq!(r.method(), http::Method::GET);
+                            assert_eq!(r.headers()[AUTHORIZATION], "Bearer original-signature");
+                            assert!(r.into_body().collect().await.unwrap().to_bytes().is_empty());
+                            Ok::<_, std::convert::Infallible>(
+                                http::Response::builder().status(status)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .header(http::header::CACHE_CONTROL, "no-store")
+                                    .body(Full::new(Bytes::from_static(br#"{"guest_services_idle":false}"#))).unwrap()
+                            )
+                        }),
+                    )
+                    .await.unwrap();
+            });
+            let response = forward(
+                socket.to_str().unwrap(), http::Method::GET, route,
+                http::HeaderValue::from_static("Bearer original-signature"), Bytes::new(),
+            ).await;
+            if accepted {
+                let response = response.unwrap();
+                assert_eq!(response.status().as_u16(), status);
+                assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), r#"{"guest_services_idle":false}"#);
+            } else {
+                assert!(response.is_err());
+            }
+            server.await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn fixed_resource_proxy_preserves_original_and_closes_connection() {

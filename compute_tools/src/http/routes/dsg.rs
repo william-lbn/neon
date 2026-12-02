@@ -62,6 +62,7 @@ pub(in crate::http) fn router(compute_id: String, jwks: JwkSet) -> Router<Arc<Co
         .route("/dsg/v1/resource/identity", get(super::dsg_resource::proxy))
         .route("/dsg/v1/resource/process", get(super::dsg_resource::proxy))
         .route("/dsg/v1/resource/state", get(super::dsg_resource::proxy))
+        .route("/dsg/v1/resource/migration-idle", get(super::dsg_resource::proxy))
         .route(
             "/dsg/v1/resource/array-authorize",
             post(super::dsg_resource::proxy),

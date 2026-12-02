@@ -340,6 +340,7 @@ async fn resource_routes_require_control_scope_and_frozen_instance_before_uds() 
     let app = router(&node(signer.jwks.clone(), true, None));
     for (method, path) in [
         (Method::GET, "/dsg/v1/resource/identity"),
+        (Method::GET, "/dsg/v1/resource/migration-idle"),
         (Method::POST, "/dsg/v1/resource/fence"),
         (Method::POST, "/dsg/v1/resource/apply"),
         (Method::POST, "/dsg/v1/resource/observe"),
