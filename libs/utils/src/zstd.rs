@@ -12,6 +12,30 @@ use tokio::io::{AsyncBufRead, AsyncSeekExt, AsyncWriteExt};
 use tokio_tar::{Archive, Builder, HeaderMode};
 use walkdir::WalkDir;
 
+unsafe extern "C" {
+    fn ZSTD_estimateDStreamSize(window_size: usize) -> usize;
+    fn ZSTD_estimateCStreamSize(level: std::ffi::c_int) -> usize;
+    fn ZSTD_isError(code: usize) -> std::ffi::c_uint;
+}
+
+/// Workspace required by the linked libzstd for a streaming decoder with this window.
+pub fn decoder_workspace_bytes(window_bytes: usize) -> Option<usize> {
+    // SAFETY: these libzstd queries only take integer values and return an encoded size.
+    unsafe {
+        let size = ZSTD_estimateDStreamSize(window_bytes);
+        (ZSTD_isError(size) == 0).then_some(size)
+    }
+}
+
+/// Workspace required by the linked libzstd for a single-threaded streaming encoder.
+pub fn encoder_workspace_bytes(compression_level: i32) -> Option<usize> {
+    // SAFETY: these libzstd queries only take integer values and return an encoded size.
+    unsafe {
+        let size = ZSTD_estimateCStreamSize(compression_level);
+        (ZSTD_isError(size) == 0).then_some(size)
+    }
+}
+
 /// Creates a Zstandard tarball.
 pub async fn create_zst_tarball(path: &Utf8Path, tarball: &Utf8Path) -> Result<(File, u64)> {
     let file = OpenOptions::new()

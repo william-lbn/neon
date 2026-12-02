@@ -1,6 +1,7 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use zstd::stream::raw::{DParameter, Decoder, Operation};
 
@@ -10,6 +11,7 @@ use zstd::stream::raw::{DParameter, Decoder, Operation};
 pub(super) struct Limit {
     decoded: usize,
     encoded: usize,
+    window_log: u32,
 }
 
 impl Limit {
@@ -25,8 +27,55 @@ impl Limit {
                 Ok(Some(Self {
                     decoded,
                     encoded: zstd::zstd_safe::compress_bound(decoded),
+                    window_log: (usize::BITS - (decoded - 1).leading_zeros()).max(21),
                 }))
             }
+        }
+    }
+
+    pub(super) fn managed(
+        wire_bytes: u64,
+        encoded: u64,
+        window: u64,
+        outside: u64,
+        exporting: bool,
+    ) -> Result<Option<Self>> {
+        let Some(payload) = wire_bytes.checked_sub(4) else { return Ok(None) };
+        let Some(mut limit) = Self::from_native(Some(i64::try_from(payload)?))? else { return Ok(None) };
+        if encoded == 0 || window < 1024 {
+            return Ok(None);
+        }
+        limit.encoded = limit.encoded.min(usize::try_from(encoded)?);
+        limit.window_log = window.ilog2().min(limit.window_log);
+        // The existing producer uses the default streaming level and a maximum 2 MiB window.
+        if exporting && limit.window_log < 21 {
+            return Ok(None);
+        }
+        let workspace = if exporting {
+            utils::zstd::encoder_workspace_bytes(3)
+        } else {
+            utils::zstd::decoder_workspace_bytes(1usize << limit.window_log)
+        };
+        let Some(workspace) = workspace else { return Ok(None) };
+        // Keep both wire buffers, transient Vec growth, the PG row/bind copy and
+        // the original codec workspace within the separately retained outside reserve.
+        let data = limit
+            .decoded
+            .checked_add(limit.encoded)
+            .and_then(|n| n.checked_mul(3))
+            .and_then(|n| n.checked_add(workspace))
+            .and_then(|n| n.checked_add(8192));
+        if data.is_none_or(|n| n as u64 > outside) {
+            return Ok(None);
+        }
+        Ok(Some(limit))
+    }
+
+    pub(super) fn intersect(self, other: Self) -> Self {
+        Self {
+            decoded: self.decoded.min(other.decoded),
+            encoded: self.encoded.min(other.encoded),
+            window_log: self.window_log.min(other.window_log),
         }
     }
 }
@@ -127,8 +176,7 @@ pub(super) async fn decode(input: &[u8], limit: Limit, token: &CancellationToken
     // 旧生产者是默认level=3的Zstd流编码器（未知输入长度，windowLog=21）。
     // 保留其2MiB格式兼容窗，同时限制恶意帧声明；大输入只按原接收上界
     // 向上取整，绝不继承解码库默认128MiB窗口。原生边界单独限制输出。
-    let window_log = (usize::BITS - (limit.decoded - 1).leading_zeros()).max(21);
-    decoder.set_parameter(DParameter::WindowLogMax(window_log))?;
+    decoder.set_parameter(DParameter::WindowLogMax(limit.window_log))?;
     let mut output = Vec::new();
     let mut consumed = 0;
     // 这里只是有界调度/取消粒度，不是独立的用户额度。
@@ -154,6 +202,29 @@ pub(super) async fn decode(input: &[u8], limit: Limit, token: &CancellationToken
             bail!("truncated LFC metadata frame");
         }
         // 同一任务仍处于Prewarming；取消后不将尚在解码的工作移到后台。
+        tokio::task::yield_now().await;
+    }
+}
+
+pub(super) async fn encode(state: &[u8], limit: Limit, token: &CancellationToken) -> Result<Read> {
+    if state.len() > limit.decoded {
+        return Ok(Read::TooLarge);
+    }
+    let mut encoder = async_compression::tokio::bufread::ZstdEncoder::new(state);
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let n = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(Read::Cancelled),
+            n = encoder.read(&mut buffer) => n?,
+        };
+        if n == 0 {
+            return Ok(Read::Ready(output));
+        }
+        if !append_bounded(&mut output, &buffer[..n], limit.encoded)? {
+            return Ok(Read::TooLarge);
+        }
         tokio::task::yield_now().await;
     }
 }
@@ -297,18 +368,14 @@ mod tests {
     #[tokio::test]
     async fn truncated_or_failed_network_is_not_complete() {
         let stream = futures::stream::iter([Ok(Bytes::from_static(b"abc"))]);
-        assert!(
-            collect(stream, Some(4), 6, &CancellationToken::new())
-                .await
-                .is_err()
-        );
+        assert!(collect(stream, Some(4), 6, &CancellationToken::new())
+            .await
+            .is_err());
         let stream =
             futures::stream::iter([Err(std::io::Error::other("original network failure"))]);
-        assert!(
-            collect(stream, None, 6, &CancellationToken::new())
-                .await
-                .is_err()
-        );
+        assert!(collect(stream, None, 6, &CancellationToken::new())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -394,24 +461,18 @@ mod tests {
         let encoded = old_encoder(&data).await;
         let cap = limit(data.len());
         for cut in [0, 1, encoded.len() - 1] {
-            assert!(
-                decode(&encoded[..cut], cap, &CancellationToken::new())
-                    .await
-                    .is_err()
-            );
-        }
-        assert!(
-            decode(b"not zstd", cap, &CancellationToken::new())
+            assert!(decode(&encoded[..cut], cap, &CancellationToken::new())
                 .await
-                .is_err()
-        );
+                .is_err());
+        }
+        assert!(decode(b"not zstd", cap, &CancellationToken::new())
+            .await
+            .is_err());
         let mut trailing = encoded;
         trailing.push(0);
-        assert!(
-            decode(&trailing, cap, &CancellationToken::new())
-                .await
-                .is_err()
-        );
+        assert!(decode(&trailing, cap, &CancellationToken::new())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -425,11 +486,9 @@ mod tests {
             .await
             .unwrap();
         assert!(old.is_empty());
-        assert!(
-            decode(&frame, limit(1024), &CancellationToken::new())
-                .await
-                .is_err()
-        );
+        assert!(decode(&frame, limit(1024), &CancellationToken::new())
+            .await
+            .is_err());
     }
 
     #[tokio::test]

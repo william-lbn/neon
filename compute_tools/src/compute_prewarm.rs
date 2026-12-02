@@ -12,6 +12,7 @@ use tokio::{io::AsyncReadExt, select, spawn};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+mod budget;
 mod metadata;
 mod task;
 
@@ -22,6 +23,7 @@ mod lifecycle_tests;
 struct EndpointStoragePair {
     url: String,
     token: String,
+    managed: Option<budget::Identity>,
 }
 
 const KEY: &str = "lfc_state";
@@ -212,7 +214,11 @@ impl EndpointStoragePair {
             bail!("pspec.endpoint_storage_token missing")
         };
         let token = token.clone();
-        Ok(EndpointStoragePair { url, token })
+        let managed = pspec.spec.dynamic_shared_buffers.as_ref().map(|original| budget::Identity {
+            vm_uid: original.vm_uid.clone(),
+            compute_id: original.compute_instance_id.clone(),
+        });
+        Ok(EndpointStoragePair { url, token, managed })
     }
 }
 
@@ -387,7 +393,15 @@ impl ComputeNode {
         }
         .context("connecting to postgres for original LFC prewarm")?;
         let driver = spawn(connection);
-        let outcome = Self::prewarm_with_client(&client, source, token, connection_config, exit).await;
+        let outcome = async {
+            let policy = select! {
+                _ = token.cancelled() => return Ok(LfcPrewarmState::Cancelled),
+                read = tokio::time::timeout(LFC_CONTROL_TIMEOUT, budget::read(&client, source.managed.as_ref(), false)) => read??,
+            };
+            if matches!(policy, budget::Policy::Disabled) { return Ok(LfcPrewarmState::Skipped) }
+            let operation = Self::prewarm_with_client(&client, source, token.clone(), connection_config, exit, policy);
+            budget::run(policy, &token, operation).await
+        }.await;
         finish_lfc_query(client, driver, outcome).await
     }
 
@@ -397,10 +411,12 @@ impl ComputeNode {
         token: CancellationToken,
         connection_config: tokio_postgres::Config,
         exit: &mut OriginalPrewarmExit,
+        policy: budget::Policy,
     ) -> Result<LfcPrewarmState> {
         let EndpointStoragePair {
             url,
             token: storage_token,
+            ..
         } = source;
 
         // 先从原维护连接读取原生格式/启动缓存包络，不能让未限额清单先进入
@@ -424,6 +440,12 @@ impl ComputeNode {
         let Some(limit) = metadata::Limit::from_native(raw_limit)? else {
             info!("skipping optional LFC prewarm: native metadata bound unavailable or disabled");
             return Ok(LfcPrewarmState::Skipped);
+        };
+
+        let limit = match policy {
+            budget::Policy::Managed {limit: original, ..} => limit.intersect(original),
+            budget::Policy::Legacy => limit,
+            budget::Policy::Disabled => return Ok(LfcPrewarmState::Skipped),
         };
 
         // 原生二进制与本数据库目录分别确认。旧 Reader 目录没有新 SQL 时
@@ -655,10 +677,6 @@ impl ComputeNode {
         token: CancellationToken,
         connection_config: tokio_postgres::Config,
     ) -> Result<LfcOffloadState> {
-        let EndpointStoragePair { url, token: storage_token } = source;
-        info!(%url, "requesting LFC state from Postgres");
-
-        let mut now = Instant::now();
         let (client, connection) = select! {
             biased;
             _ = token.cancelled() => return Ok(LfcOffloadState::Skipped),
@@ -666,6 +684,27 @@ impl ComputeNode {
         }
         .context("connecting to postgres for original LFC offload")?;
         let driver = spawn(connection);
+        let policy = select! {
+            _ = token.cancelled() => Ok(budget::Policy::Disabled),
+            read = tokio::time::timeout(LFC_CONTROL_TIMEOUT, budget::read(&client, source.managed.as_ref(), true)) =>
+                read.context("reading original export budget").and_then(|r| r),
+        };
+        let policy = match policy {
+            Ok(budget::Policy::Disabled) => return finish_lfc_query(client, driver, Ok(LfcOffloadState::Skipped)).await,
+            Err(error) => return finish_lfc_query(client, driver, Err(error)).await,
+            Ok(policy) => policy,
+        };
+        let operation = Self::offload_with_client(source, token.clone(), client, driver, policy);
+        budget::run(policy, &token, operation).await
+    }
+
+    async fn offload_with_client(
+        source: EndpointStoragePair, token: CancellationToken, client: tokio_postgres::Client,
+        driver: JoinHandle<std::result::Result<(), tokio_postgres::Error>>, policy: budget::Policy,
+    ) -> Result<LfcOffloadState> {
+        let EndpointStoragePair {url, token:storage_token, ..} = source;
+        info!(%url, "requesting LFC state from Postgres");
+        let mut now = Instant::now();
         let outcome = if token.is_cancelled() {
             Ok(None)
         } else {
@@ -690,12 +729,22 @@ impl ComputeNode {
         let state_query_time_ms = now.elapsed().as_millis() as u32;
         now = Instant::now();
 
-        let mut compressed = Vec::new();
-        let mut encoder = ZstdEncoder::new(state);
-        select! {
-            biased;
-            _ = token.cancelled() => return Ok(LfcOffloadState::Skipped),
-            result = encoder.read_to_end(&mut compressed) => result.context("compressing LFC state")?,
+        let compressed = match policy {
+            budget::Policy::Managed {limit, ..} => match metadata::encode(state, limit, &token).await? {
+                metadata::Read::Ready(bytes) => bytes,
+                metadata::Read::Cancelled | metadata::Read::TooLarge => return Ok(LfcOffloadState::Skipped),
+            },
+            budget::Policy::Disabled => return Ok(LfcOffloadState::Skipped),
+            budget::Policy::Legacy => {
+                let mut output = Vec::new();
+                let mut encoder = ZstdEncoder::new(state);
+                select! {
+                    biased;
+                    _ = token.cancelled() => return Ok(LfcOffloadState::Skipped),
+                    result = encoder.read_to_end(&mut output) => result.context("compressing LFC state")?,
+                };
+                output
+            }
         };
         let compress_time_ms = now.elapsed().as_millis() as u32;
         now = Instant::now();
