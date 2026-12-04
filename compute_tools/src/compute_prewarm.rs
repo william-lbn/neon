@@ -29,8 +29,13 @@ struct EndpointStoragePair {
 const KEY: &str = "lfc_state";
 const LFC_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
+enum OriginalPrewarmProof {
+    Reservation(task::Ticket),
+    Task(task::Ticket),
+}
+
 struct OriginalPrewarmWitness {
-    ticket: task::Ticket,
+    proof: OriginalPrewarmProof,
     connection: tokio_postgres::Config,
 }
 
@@ -62,7 +67,7 @@ impl OriginalPrewarmExit {
         Self(Some(PendingPrewarmExit::Reservation))
     }
 
-    fn unconfirmed_ticket(witness: Arc<OriginalPrewarmWitness>) -> Self {
+    fn with_witness(witness: Arc<OriginalPrewarmWitness>) -> Self {
         Self(Some(PendingPrewarmExit::Ticket {
             witness,
             last_observation: None,
@@ -123,20 +128,53 @@ async fn observe_original_prewarm_exit(witness: &OriginalPrewarmWitness) -> Resu
     .context("opening the original LFC observation connection")?;
     let driver = spawn(connection);
     let outcome = async {
-        let row = tokio::time::timeout(
-            LFC_CONTROL_TIMEOUT,
-            client.query_one(
-                "SELECT neon.get_prewarm_task($1)::text",
-                &[&witness.ticket.as_str()],
-            ),
-        )
-        .await
-        .context("waiting for original LFC exit evidence")?
-        .context("reading original LFC exit evidence")?;
-        task::Receipt::parse(row.try_get::<_, &str>(0)?, &witness.ticket)?.require_quiescent()
+        match &witness.proof {
+            OriginalPrewarmProof::Reservation(guard) => {
+                let row = tokio::time::timeout(
+                    LFC_CONTROL_TIMEOUT,
+                    client.query_one(
+                        "SELECT neon.observe_prewarm_reservation_exit($1)",
+                        &[&guard.as_str()],
+                    ),
+                )
+                .await
+                .context("waiting for the original LFC reservation Backend")??;
+                anyhow::ensure!(row.try_get::<_, bool>(0)?, "original LFC Backend remains active");
+                Ok(())
+            }
+            OriginalPrewarmProof::Task(ticket) => {
+                let row = tokio::time::timeout(
+                    LFC_CONTROL_TIMEOUT,
+                    client.query_one(
+                        "SELECT neon.get_prewarm_task($1)::text",
+                        &[&ticket.as_str()],
+                    ),
+                )
+                .await
+                .context("waiting for original LFC exit evidence")?
+                .context("reading original LFC exit evidence")?;
+                task::Receipt::parse(row.try_get::<_, &str>(0)?, ticket)?.require_quiescent()
+            }
+        }
     }
     .await;
     finish_lfc_query(client, driver, outcome).await
+}
+
+async fn get_original_reservation_guard(client: &tokio_postgres::Client) -> Result<Option<task::Ticket>> {
+    match tokio::time::timeout(
+        LFC_CONTROL_TIMEOUT,
+        client.query_one("SELECT neon.get_prewarm_reservation_guard()", &[]),
+    )
+    .await
+    .context("waiting for the original LFC reservation guard")?
+    {
+        Ok(row) => Ok(Some(task::Ticket::parse(row.try_get(0)?)?)),
+        Err(error) if error.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_FUNCTION) => {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("reading the original LFC reservation guard"),
+    }
 }
 
 // 只撤销尚未开始资源的原预约；已运行/未知任务由原管理器收尾。
@@ -554,8 +592,25 @@ impl ComputeNode {
             return Ok(LfcPrewarmState::Cancelled);
         }
 
-        // The reservation may have executed even if its reply is lost.
-        *exit = OriginalPrewarmExit::unconfirmed_reservation();
+        let guard = select! {
+            biased;
+            _ = token.cancelled() => return Ok(LfcPrewarmState::Cancelled),
+            result = get_original_reservation_guard(client) => result?,
+        };
+        if token.is_cancelled() {
+            return Ok(LfcPrewarmState::Cancelled);
+        }
+
+        // A lost reply is observable on current extensions. Retain the
+        // conservative hold on earlier PostgreSQL extension versions.
+        *exit = if let Some(guard) = guard {
+            OriginalPrewarmExit::with_witness(Arc::new(OriginalPrewarmWitness {
+                proof: OriginalPrewarmProof::Reservation(guard),
+                connection: connection_config.clone(),
+            }))
+        } else {
+            OriginalPrewarmExit::unconfirmed_reservation()
+        };
         let reservation = tokio::time::timeout(
             LFC_CONTROL_TIMEOUT,
             client.query_one("SELECT neon.begin_prewarm_task()", &[]),
@@ -563,12 +618,12 @@ impl ComputeNode {
         .await
         .context("waiting for original LFC task reservation")?
         .context("reserving original LFC prewarm task")?;
-        let witness = Arc::new(OriginalPrewarmWitness {
-            ticket: task::Ticket::parse(reservation.try_get(0)?)?,
+        let ticket = task::Ticket::parse(reservation.try_get(0)?)?;
+        *exit = OriginalPrewarmExit::with_witness(Arc::new(OriginalPrewarmWitness {
+            proof: OriginalPrewarmProof::Task(ticket.clone()),
             connection: connection_config,
-        });
-        let ticket = &witness.ticket;
-        *exit = OriginalPrewarmExit::unconfirmed_ticket(witness.clone());
+        }));
+        let ticket = &ticket;
         if token.is_cancelled() {
             abandon_original_prewarm(client, ticket)
                 .await?

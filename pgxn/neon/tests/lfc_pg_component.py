@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 import time
-from lfc_task_component import run_task_checks, task_receipt, quote
+from lfc_task_component import run_reservation_exit_checks, run_task_checks, task_receipt, quote
 from lfc_access_component import run_access_checks, run_generation_exhaustion
 from lfc_comm_component import run_comm_checks
 
@@ -56,7 +56,7 @@ class Session:
         assert self.process.returncode == 0
 
 
-def run(root, native, major, prewarm_readback_only=False, protocol_version=3):
+def run(root, native, major, prewarm_readback_only=False, protocol_version=3, reservation_exit_only=False):
     source = Path(__file__).resolve().parent.parent
     original = Path(os.environ[f'NEON_TEST_PG_PREFIX_{major}']).resolve()
     pg = native/f'pg{major}'
@@ -147,6 +147,13 @@ def run(root, native, major, prewarm_readback_only=False, protocol_version=3):
         writer = Session(pg/'bin/psql', socket, port)
         reader = Session(pg/'bin/psql', socket, port)
         sessions.extend([writer, reader])
+        if reservation_exit_only:
+            checks = run_reservation_exit_checks(controller, Session, pg, socket, port, source, module)
+            result = {'major': major, 'status': 'PASS', 'checks': checks,
+                      'scope': 'native original PG reservation Backend and role-bound exit evidence'}
+            (root / f'evidence/{native.name}-pg{major}.json').write_text(json.dumps(result, indent=2) + '\n')
+            print(json.dumps(result), flush=True)
+            return
         if prewarm_readback_only:
             checks = run_task_checks(controller, writer, Session, pg, socket, port, source, module)
             checks += run_comm_checks(controller, Session, pg, socket, port, protocol_version)

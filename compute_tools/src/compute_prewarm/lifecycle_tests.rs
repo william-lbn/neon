@@ -141,7 +141,9 @@ fn original_witness() -> Arc<OriginalPrewarmWitness> {
     let mut connection = tokio_postgres::Config::new();
     connection.user("original-maintenance").dbname("original-db");
     Arc::new(OriginalPrewarmWitness {
-        ticket: task::Ticket::parse(format!("0000000000000001:{}", "a".repeat(64))).unwrap(),
+        proof: OriginalPrewarmProof::Task(
+            task::Ticket::parse(format!("0000000000000001:{}", "a".repeat(64))).unwrap(),
+        ),
         connection,
     })
 }
@@ -155,9 +157,28 @@ fn lost_reservation_reply_keeps_protection_without_a_ticket_to_observe() {
 }
 
 #[test]
+fn exact_backend_witness_recovers_only_its_lost_reservation() {
+    let guard = task::Ticket::parse(format!("0000000000000002:{}", "b".repeat(64))).unwrap();
+    let original = Arc::new(OriginalPrewarmWitness {
+        proof: OriginalPrewarmProof::Reservation(guard),
+        connection: tokio_postgres::Config::new(),
+    });
+    let mut exit = OriginalPrewarmExit::with_witness(original.clone());
+    let now = Instant::now();
+    let observer = exit.begin_observation(now).unwrap();
+    assert!(Arc::ptr_eq(&observer, &original));
+    assert!(!exit.finish_observation(&original_witness(), true));
+    assert!(!exit.finish_observation(&observer, false));
+    assert!(exit.is_unconfirmed());
+    let again = exit.begin_observation(now + LFC_CONTROL_TIMEOUT).unwrap();
+    assert!(exit.finish_observation(&again, true));
+    assert!(!exit.is_unconfirmed());
+}
+
+#[test]
 fn original_exit_observation_is_single_flight_and_rate_limited() {
     let original = original_witness();
-    let mut exit = OriginalPrewarmExit::unconfirmed_ticket(original.clone());
+    let mut exit = OriginalPrewarmExit::with_witness(original.clone());
     let now = Instant::now();
     let observer = exit.begin_observation(now).unwrap();
     assert!(Arc::ptr_eq(&observer, &original));
@@ -178,9 +199,9 @@ fn original_observer_cannot_clear_a_successor_and_keeps_the_failure_outcome() {
     let original = original_witness();
     let successor = original_witness();
     let now = Instant::now();
-    state.lfc_prewarm_exit = OriginalPrewarmExit::unconfirmed_ticket(original);
+    state.lfc_prewarm_exit = OriginalPrewarmExit::with_witness(original);
     let old_observer = state.lfc_prewarm_exit.begin_observation(now).unwrap();
-    state.lfc_prewarm_exit = OriginalPrewarmExit::unconfirmed_ticket(successor.clone());
+    state.lfc_prewarm_exit = OriginalPrewarmExit::with_witness(successor.clone());
     let new_observer = state.lfc_prewarm_exit.begin_observation(now).unwrap();
     state.lfc_prewarm_state = LfcPrewarmState::Failed { error: "original response lost".into() };
     state.replace_spec(spec());

@@ -2,6 +2,7 @@
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
+#[derive(Clone)]
 pub(super) struct Ticket(String);
 
 impl Ticket {

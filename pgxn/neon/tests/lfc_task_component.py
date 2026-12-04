@@ -29,7 +29,7 @@ def run_task_checks(controller, other, session_type, pg, socket, port, source, m
         target = extension/f'lfc_task_probe--{before}--{after}.sql'
         target.write_bytes((source/name).read_bytes())
         target.chmod(0o644)
-    assert "default_version = '1.22'" in (source/'neon.control').read_text()
+    assert "default_version = '1.23'" in (source/'neon.control').read_text()
     control = extension/'lfc_task_probe.control'
     control.write_text(f"default_version='1.20'\nrelocatable=true\nmodule_pathname='{module}'\n")
     control.chmod(0o644)
@@ -181,3 +181,85 @@ def run_task_checks(controller, other, session_type, pg, socket, port, source, m
             'original task ERROR cleanup before/after DSM and worker publication',
             'original ticket cancellation and zero-resource skip',
             'versioned response evidence upgrade/downgrade, authorization and signed ticket']
+
+
+
+def run_reservation_exit_checks(controller, session_type, pg, socket, port, source, module):
+    extension = pg/'share/postgresql/extension'
+    for before, after in [('1.19', '1.20'), ('1.22', '1.23'), ('1.23', '1.22')]:
+        name = f'neon--{before}--{after}.sql'
+        assert name in (source/'Makefile').read_text()
+        target = extension/f'lfc_reservation_probe--{before}--{after}.sql'
+        target.write_bytes((source/name).read_bytes())
+        target.chmod(0o644)
+    (extension/'lfc_reservation_probe.control').write_text(
+        f"default_version='1.23'\nrelocatable=true\nmodule_pathname='{module}'\n")
+    (extension/'lfc_reservation_probe--1.19.sql').write_text('-- Isolated empty catalog fixture.\n')
+    (extension/'lfc_reservation_probe--1.20--1.22.sql').write_text('-- Readback functions are outside scope.\n')
+    for generated in ('lfc_reservation_probe.control', 'lfc_reservation_probe--1.19.sql',
+                      'lfc_reservation_probe--1.20--1.22.sql'):
+        (extension/generated).chmod(0o644)
+    controller.query('CREATE SCHEMA neon')
+    controller.query("CREATE EXTENSION lfc_reservation_probe SCHEMA neon VERSION '1.19'")
+    controller.query("ALTER EXTENSION lfc_reservation_probe UPDATE TO '1.22'")
+    assert controller.query("SELECT to_regprocedure('neon.get_prewarm_reservation_guard()') IS NULL") == ['t']
+    controller.query("ALTER EXTENSION lfc_reservation_probe UPDATE TO '1.23'")
+    controller.query('CREATE ROLE lfc_guard_secondary SUPERUSER')
+    controller.query('CREATE ROLE lfc_guard_viewer')
+    controller.query("CREATE FUNCTION exit_error(statement text) RETURNS text LANGUAGE plpgsql AS $$ "
+                     "BEGIN EXECUTE statement; RETURN '00000'; "
+                     "EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE; END $$")
+    for function in ('get_prewarm_reservation_guard()', 'observe_prewarm_reservation_exit(text)'):
+        assert controller.query("SELECT has_function_privilege('lfc_guard_viewer',"
+                                + quote('neon.' + function) + ",'EXECUTE')") == ['f']
+
+    def check(guard, expected):
+        assert controller.query('SELECT neon.observe_prewarm_reservation_exit('+quote(guard)+')') == [expected]
+
+    original = session_type(pg/'bin/psql', socket, port)
+    try:
+        guard = original.query('SELECT neon.get_prewarm_reservation_guard()')[0]
+        assert re.fullmatch('[0-9a-f]{16}:[0-9a-f]{64}', guard)
+        check(guard, 'f')
+        # Do not process the begin response before checking the original Backend.
+        original.send('SELECT neon.begin_prewarm_task()')
+        check(guard, 'f')
+        ticket = original.result()[0]
+        assert task_receipt(controller, ticket)['state'] == 'reserved'
+        bad_calls = ('SELECT neon.get_prewarm_task('+quote(guard)+')',
+                     'SELECT neon.observe_prewarm_reservation_exit('+quote(ticket)+')')
+        for call in bad_calls:
+            assert controller.query('SELECT exit_error('+quote(call)+')') == ['55000']
+        controller.query('SET ROLE lfc_guard_secondary')
+        call = 'SELECT neon.observe_prewarm_reservation_exit('+quote(guard)+')'
+        assert controller.query('SELECT exit_error('+quote(call)+')') == ['55000']
+        controller.query('RESET ROLE')
+    finally:
+        original.close()
+    deadline = time.monotonic() + 3
+    while controller.query('SELECT neon.observe_prewarm_reservation_exit('+quote(guard)+')') == ['f']:
+        assert time.monotonic() < deadline, 'original reservation Backend never reached native exit'
+        time.sleep(0.02)
+    check(guard, 't')
+    assert task_receipt(controller, ticket)['quiescent']
+    successor = controller.query('SELECT neon.begin_prewarm_task()')[0]
+    check(guard, 't')
+    assert task_receipt(controller, successor)['state'] == 'reserved'
+    assert task_receipt(controller, successor, abandon=True)['quiescent']
+    no_dispatch = session_type(pg/'bin/psql', socket, port)
+    try:
+        undispatched = no_dispatch.query('SELECT neon.get_prewarm_reservation_guard()')[0]
+        check(undispatched, 'f')
+    finally:
+        no_dispatch.close()
+    deadline = time.monotonic() + 3
+    while controller.query('SELECT neon.observe_prewarm_reservation_exit('+quote(undispatched)+')') == ['f']:
+        assert time.monotonic() < deadline, 'undispatched Backend never reached native exit'
+        time.sleep(0.02)
+    check(undispatched, 't')
+    controller.query("ALTER EXTENSION lfc_reservation_probe UPDATE TO '1.22'")
+    assert controller.query("SELECT to_regprocedure('neon.get_prewarm_reservation_guard()') IS NULL") == ['t']
+    assert controller.query("SELECT to_regprocedure('neon.observe_prewarm_reservation_exit(text)') IS NULL") == ['t']
+    assert controller.query("SELECT to_regprocedure('neon.begin_prewarm_task()') IS NOT NULL") == ['t']
+    return ['upgrade_and_downgrade', 'maintenance_only', 'live_backend_held', 'receipt_domains_separate',
+            'different_actor_rejected', 'lost_begin_exact_backend_exit', 'successor_unchanged', 'unsubmitted_begin_exit']

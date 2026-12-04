@@ -41,6 +41,7 @@
 #include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/pg_shmem.h"
+#include "storage/procarray.h"
 #include "storage/procsignal.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
@@ -326,6 +327,8 @@ typedef struct FileCacheControl
 	LfcPrewarmIdentity prewarm_identity;
 	uint8 prewarm_task_key[LFC_TASK_KEY_BYTES];
 	bool prewarm_task_key_available;
+	uint8 prewarm_guard_key[LFC_TASK_KEY_BYTES];
+	bool prewarm_guard_key_available;
 } FileCacheControl;
 
 #define FILE_CACHE_STATE_MAGIC 0xfcfcfcfc
@@ -927,6 +930,8 @@ LfcShmemInit(void)
 		/* 身份秘密只生于本次 PG shared-memory boot；失败关闭新协议，旧缓存仍可用。 */
 		lfc_ctl->prewarm_task_key_available =
 			pg_strong_random(lfc_ctl->prewarm_task_key, sizeof(lfc_ctl->prewarm_task_key));
+		lfc_ctl->prewarm_guard_key_available =
+			pg_strong_random(lfc_ctl->prewarm_guard_key, sizeof(lfc_ctl->prewarm_guard_key));
 		dlist_init(&lfc_ctl->lru);
 		dlist_init(&lfc_ctl->holes);
 
@@ -3658,6 +3663,58 @@ lfc_prewarm_receipt_json(const char *ticket, const LfcPrewarmReceipt *receipt)
 						 receipt->total_pages, receipt->prewarmed_pages,
 						 receipt->skipped_pages, receipt->active_workers);
 	return DirectFunctionCall1(jsonb_in, CStringGetDatum(output.data));
+}
+
+/*
+ * Issued on the dedicated original Backend before begin is dispatched. This
+ * signature uses a distinct postmaster-local key and cannot name a prewarm task.
+ */
+PG_FUNCTION_INFO_V1(get_prewarm_reservation_guard);
+Datum
+get_prewarm_reservation_guard(PG_FUNCTION_ARGS)
+{
+	char guard[LFC_TASK_TOKEN_LENGTH + 1];
+
+	lfc_prewarm_require_task_protocol();
+	if (!lfc_ctl->prewarm_guard_key_available || MyProcPid <= 0 ||
+		!lfc_task_sign_token(lfc_ctl->prewarm_guard_key, (uint64) MyProcPid,
+							 GetUserId(), MyDatabaseId, guard))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("original prewarm Backend guard is unavailable")));
+	PG_RETURN_TEXT_P(cstring_to_text(guard));
+}
+
+/*
+ * The ProcArray read waits for the original Backend to leave. Independently
+ * require the shared LFC state to confirm no outstanding work for that PID.
+ * PID reuse may delay confirmation, but cannot confirm a live original Backend.
+ */
+PG_FUNCTION_INFO_V1(observe_prewarm_reservation_exit);
+Datum
+observe_prewarm_reservation_exit(PG_FUNCTION_ARGS)
+{
+	text *value = PG_GETARG_TEXT_PP(0);
+	uint64 pid;
+	LfcPrewarmIdentity *identity;
+	bool exited;
+
+	lfc_prewarm_require_task_protocol();
+	if (!lfc_ctl->prewarm_guard_key_available ||
+		VARSIZE_ANY_EXHDR(value) != LFC_TASK_TOKEN_LENGTH ||
+		!lfc_task_verify_token(lfc_ctl->prewarm_guard_key, VARDATA_ANY(value),
+							   LFC_TASK_TOKEN_LENGTH, GetUserId(), MyDatabaseId, &pid) ||
+		pid == 0 || pid > INT_MAX)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("original prewarm Backend guard rejected")));
+	if (BackendPidGetProc((int) pid) != NULL)
+		PG_RETURN_BOOL(false);
+
+	LWLockAcquire(lfc_lock, LW_SHARED);
+	identity = &lfc_ctl->prewarm_identity;
+	exited = !identity->poisoned && lfc_task_shape_valid(identity) &&
+		(identity->owner.backend != (int) pid || !lfc_task_active(identity));
+	LWLockRelease(lfc_lock);
+	PG_RETURN_BOOL(exited);
 }
 
 PG_FUNCTION_INFO_V1(begin_prewarm_task);
