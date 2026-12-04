@@ -65,6 +65,10 @@ pub enum LfcPrewarmState {
         state_download_time_ms: u32,
         uncompress_time_ms: u32,
         prewarm_time_ms: u32,
+        /// Count of matched successful PageService replies for this exact task.
+        /// An absent count means the original response set is unconfirmed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pageserver_acknowledged_pages: Option<u32>,
     },
     /// Unexpected error happened during prewarming. Note, `Not Found 404`
     /// response from the endpoint storage is explicitly excluded here

@@ -336,6 +336,7 @@ fn configuration_cancel_between_query_completion_and_publication_wins() {
         state_download_time_ms: 1,
         uncompress_time_ms: 1,
         prewarm_time_ms: 1,
+        pageserver_acknowledged_pages: None,
     };
     state.replace_spec(spec());
     finish_original_prewarm(&mut state, completed);

@@ -177,6 +177,9 @@ typedef struct PrewarmWorkerState
 {
 	uint32		prewarmed_pages;
 	uint32		skipped_pages;
+	/* Independent of completed, which error cleanup also sets. */
+	uint32		confirmed_reads;
+	bool		readback_sealed;
 	TimestampTz completed;
 } PrewarmWorkerState;
 
@@ -1505,6 +1508,8 @@ typedef struct LfcPrewarmReceipt
 	uint32 prewarmed_pages;
 	uint32 skipped_pages;
 	uint32 active_workers;
+	uint32 confirmed_reads;
+	bool readback_sealed;
 } LfcPrewarmReceipt;
 
 static uint64
@@ -1569,7 +1574,7 @@ lfc_prewarm_activate_locked(LfcPrewarmTask *task, uint64 reservation)
 static void
 lfc_prewarm_capture_locked(uint64 sequence, LfcPrewarmReceipt *receipt)
 {
-	uint64 loaded = 0, skipped = 0;
+	uint64 loaded = 0, skipped = 0, replies = 0;
 
 	memset(receipt, 0, sizeof(*receipt));
 	receipt->sequence = sequence;
@@ -1583,22 +1588,27 @@ lfc_prewarm_capture_locked(uint64 sequence, LfcPrewarmReceipt *receipt)
 		return;
 	}
 	receipt->total_pages = lfc_ctl->total_prewarm_pages;
+	receipt->readback_sealed = receipt->observation.quiescent && lfc_ctl->n_prewarm_workers > 0;
 	for (size_t i = 0; i < lfc_ctl->n_prewarm_workers; i++)
 	{
 		PrewarmWorkerState *worker = &lfc_ctl->prewarm_workers[i];
 
 		loaded += worker->prewarmed_pages;
 		skipped += worker->skipped_pages;
+		replies += worker->confirmed_reads;
+		receipt->readback_sealed &= worker->readback_sealed;
 		receipt->active_workers += worker->completed == 0;
 	}
-	if (loaded + skipped > receipt->total_pages ||
+	if (loaded + skipped > receipt->total_pages || replies > receipt->total_pages ||
 		(receipt->observation.quiescent && receipt->active_workers != 0))
 	{
 		receipt->observation.known = false;
 		return;
 	}
+	receipt->readback_sealed &= loaded + skipped == receipt->total_pages;
 	receipt->prewarmed_pages = (uint32) loaded;
 	receipt->skipped_pages = (uint32) skipped;
+	receipt->confirmed_reads = (uint32) replies;
 	if (!receipt->observation.quiescent && receipt->active_workers == 0)
 		receipt->active_workers = 1;
 }
@@ -2092,7 +2102,7 @@ void
 lfc_prewarm_main(Datum main_arg)
 {
 	size_t snd_idx = 0, rcv_idx = 0;
-	size_t n_sent = 0, n_received = 0;
+	size_t n_sent = 0, n_received = 0, successful_replies = 0;
 	size_t fcs_chunk_size_log;
 	size_t max_prefetch_pages;
 	size_t prewarm_batch;
@@ -2207,21 +2217,23 @@ lfc_prewarm_main(Datum main_arg)
 		}
 		if (n_received < n_sent)
 		{
-			bool received;
+			LfcReadCompletion received;
 
 			if (!lfc_prewarm_next_page(bitmap, max_prefetch_pages, fcs_chunk_size_log,
 									 n_workers, worker_id, &rcv_idx) || rcv_idx >= snd_idx)
 				elog(ERROR, "LFC: prewarm receive differs from original requests");
 			tag = fcs->chunks[rcv_idx >> fcs_chunk_size_log];
 			tag.blockNum += rcv_idx & (((size_t) 1 << fcs_chunk_size_log) - 1);
-			received = communicator_prefetch_receive(tag);
+			received = communicator_prewarm_receive(tag);
+			if (received != LFC_READ_UNCONFIRMED)
+				successful_replies++;
 			LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 			if (!lfc_prewarm_worker_current_locked())
 			{
 				LWLockRelease(lfc_lock);
 				break;
 			}
-			if (received)
+			if (received == LFC_READ_INSTALLED)
 				ws->prewarmed_pages += 1;
 			else
 				ws->skipped_pages += 1;
@@ -2246,7 +2258,19 @@ lfc_prewarm_main(Datum main_arg)
 	LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 	if (lfc_ctl->prewarm_identity.sequence == arguments.sequence &&
 		lfc_ctl->prewarm_cache_generation == arguments.cache_generation)
-		lfc_ctl->prewarm_workers[worker_id].completed = GetCurrentTimestamp();
+	{
+		/* An exact PageServer response was matched for each requested page
+		 * before ending this worker. Protocol 2 does not echo request identity. */
+		if (lfc_prewarm_worker_current_locked() &&
+			(n_sent == 0 || neon_protocol_version >= 3) &&
+			n_sent == successful_replies && n_sent == n_received &&
+			n_sent <= UINT32_MAX && communicator_prewarm_response_set_intact())
+		{
+			ws->confirmed_reads = (uint32) successful_replies;
+			ws->readback_sealed = true;
+		}
+		ws->completed = GetCurrentTimestamp();
+	}
 	LWLockRelease(lfc_lock);
 }
 
@@ -3687,6 +3711,36 @@ get_prewarm_task(PG_FUNCTION_ARGS)
 	lfc_prewarm_capture_locked(sequence, &receipt);
 	LWLockRelease(lfc_lock);
 	return lfc_prewarm_receipt_json(ticket, &receipt);
+}
+
+/*
+ * Versioned separately from the strict v2 local task receipt. An authentic
+ * successful response covers only this task's page requests, not detached
+ * Storage work, filesystem durability, or authority to return capacity.
+ */
+PG_FUNCTION_INFO_V1(get_prewarm_task_readback);
+Datum
+get_prewarm_task_readback(PG_FUNCTION_ARGS)
+{
+	char ticket[LFC_TASK_TOKEN_LENGTH + 1];
+	uint64 sequence;
+	LfcPrewarmReceipt receipt;
+	StringInfoData output;
+
+	lfc_prewarm_require_task_protocol();
+	sequence = lfc_prewarm_read_ticket(PG_GETARG_TEXT_PP(0), ticket);
+	LWLockAcquire(lfc_lock, LW_SHARED);
+	lfc_prewarm_capture_locked(sequence, &receipt);
+	LWLockRelease(lfc_lock);
+	initStringInfo(&output);
+	appendStringInfo(&output, "{\"version\":1,\"scope\":\"original_prewarm_page_responses\","
+					 "\"release_authorized\":false,\"ticket\":\"%s\",\"acknowledged_pages\":",
+					 ticket);
+	if (receipt.observation.known && receipt.readback_sealed)
+		appendStringInfo(&output, "%u}", receipt.confirmed_reads);
+	else
+		appendStringInfoString(&output, "null}");
+	return DirectFunctionCall1(jsonb_in, CStringGetDatum(output.data));
 }
 
 PG_FUNCTION_INFO_V1(abandon_prewarm_task);

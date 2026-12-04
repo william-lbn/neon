@@ -40,7 +40,16 @@ extern int communicator_prefetch_lookupv(NRelFileInfo rinfo, ForkNumber forknum,
 extern void communicator_prefetch_register_bufferv(BufferTag tag, neon_request_lsns *frlsns,
 												   BlockNumber nblocks, const bits8 *mask);
 /* true 仅表示原有效页面已实际安装到 LFC；错误/断连/未安装均为 false。 */
+typedef enum LfcReadCompletion
+{
+	LFC_READ_UNCONFIRMED,
+	LFC_READ_ANSWERED,
+	LFC_READ_INSTALLED
+} LfcReadCompletion;
+
 extern bool communicator_prefetch_receive(BufferTag tag);
+extern LfcReadCompletion communicator_prewarm_receive(BufferTag tag);
+extern bool communicator_prewarm_response_set_intact(void);
 
 extern int communicator_read_slru_segment(SlruKind kind, int64 segno,
 										  neon_request_lsns *request_lsns,

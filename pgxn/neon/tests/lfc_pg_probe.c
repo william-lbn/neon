@@ -356,6 +356,10 @@ _PG_init(void)
     ProcessInterruptsCallback = probe_interrupts;
     lfc_init();
 #ifdef NEON_LFC_REAL_COMMUNICATOR
+    DefineCustomIntVariable("neon.protocol_version",
+                            "Isolated Page API protocol version", NULL,
+                            &neon_protocol_version, 3, 2, 3, PGC_POSTMASTER,
+                            0, NULL, NULL, NULL);
     probe_comm_init();
 #endif
     previous_request = shmem_request_hook;
