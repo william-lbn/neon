@@ -56,7 +56,7 @@ class Session:
         assert self.process.returncode == 0
 
 
-def run(root, native, major):
+def run(root, native, major, prewarm_readback_only=False, protocol_version=3):
     source = Path(__file__).resolve().parent.parent
     original = Path(os.environ[f'NEON_TEST_PG_PREFIX_{major}']).resolve()
     pg = native/f'pg{major}'
@@ -94,7 +94,8 @@ def run(root, native, major):
                      f"shared_preload_libraries='{module}'\nshared_buffers='8MB'\n"
                      "neon.max_file_cache_size='64MB'\nneon.file_cache_size_limit='32MB'\n"
                      "autovacuum=off\nmax_connections=10\n")
-        config.write("max_worker_processes=2\nmax_logical_replication_workers=0\n")
+        config.write("max_worker_processes=2\nmax_logical_replication_workers=0\n"
+                     f"neon.protocol_version={protocol_version}\n")
     sessions = []
     started = False
     try:
@@ -146,6 +147,14 @@ def run(root, native, major):
         writer = Session(pg/'bin/psql', socket, port)
         reader = Session(pg/'bin/psql', socket, port)
         sessions.extend([writer, reader])
+        if prewarm_readback_only:
+            checks = run_task_checks(controller, writer, Session, pg, socket, port, source, module)
+            checks += run_comm_checks(controller, Session, pg, socket, port, protocol_version)
+            result = {'major': major, 'status': 'PASS', 'checks': checks,
+                      'scope': 'native original PG workers and communicator with local scripted Page API responses'}
+            (root / f'evidence/{native.name}-pg{major}.json').write_text(json.dumps(result, indent=2) + '\n')
+            print(json.dumps(result), flush=True)
+            return
         assert writer.query('SELECT lfc_test_fill(0)') == ['t']
         assert reader.query('SELECT lfc_test_read(0)') == ['t']
         before = controller.state()

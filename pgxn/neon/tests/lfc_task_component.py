@@ -23,19 +23,22 @@ def run_task_checks(controller, other, session_type, pg, socket, port, source, m
     # 只复制待验升级/降级 SQL；1.19 是空目录夹具，不能称作完整扩展安装。
     extension = pg/'share/postgresql/extension'
     assert extension.is_dir()
-    for before, after in [('1.19', '1.20'), ('1.20', '1.19')]:
+    for before, after in [('1.19', '1.20'), ('1.20', '1.19'), ('1.21', '1.22'), ('1.22', '1.21')]:
         name = f'neon--{before}--{after}.sql'
         assert name in (source/'Makefile').read_text()
         target = extension/f'lfc_task_probe--{before}--{after}.sql'
         target.write_bytes((source/name).read_bytes())
         target.chmod(0o644)
-    assert "default_version = '1.21'" in (source/'neon.control').read_text()
+    assert "default_version = '1.22'" in (source/'neon.control').read_text()
     control = extension/'lfc_task_probe.control'
     control.write_text(f"default_version='1.20'\nrelocatable=true\nmodule_pathname='{module}'\n")
     control.chmod(0o644)
     baseline = extension/'lfc_task_probe--1.19.sql'
     baseline.write_text('-- Isolated empty catalog fixture, not a Neon product baseline.\n')
     baseline.chmod(0o644)
+    intermediate = extension/'lfc_task_probe--1.20--1.21.sql'
+    intermediate.write_text('-- Unchanged access-feature migration is outside this fixture.\n')
+    intermediate.chmod(0o644)
     controller.query('CREATE SCHEMA neon')
     controller.query("CREATE EXTENSION lfc_task_probe SCHEMA neon VERSION '1.19'")
     assert controller.query("SELECT to_regprocedure('neon.begin_prewarm_task()') IS NULL") == ['t']
@@ -159,6 +162,16 @@ def run_task_checks(controller, other, session_type, pg, socket, port, source, m
                      "'receipt',neon.prewarm_local_cache_task(lfc_test_manifest(),ticket,workers)); "
                      "EXCEPTION WHEN query_canceled THEN RETURN jsonb_build_object('sqlstate',SQLSTATE); "
                      "WHEN OTHERS THEN RETURN jsonb_build_object('sqlstate',SQLSTATE); END $$")
+    controller.query("ALTER EXTENSION lfc_task_probe UPDATE TO '1.22'")
+    controller.query("ALTER EXTENSION lfc_task_probe UPDATE TO '1.21'")
+    assert controller.query("SELECT to_regprocedure('neon.get_prewarm_task_readback(text)') IS NULL") == ['t']
+    controller.query("ALTER EXTENSION lfc_task_probe UPDATE TO '1.22'")
+    assert controller.query("SELECT has_function_privilege('lfc_observer','neon.get_prewarm_task_readback(text)','EXECUTE')") == ['f']
+    controller.query("SET ROLE lfc_observer")
+    assert error(f'SELECT neon.get_prewarm_task_readback({quote(ticket)})') == '42501'
+    controller.query("RESET ROLE")
+    changed = ticket[:17] + ('0' if ticket[17] != '0' else '1') + ticket[18:]
+    assert error(f'SELECT neon.get_prewarm_task_readback({quote(changed)})') == '55000'
     return ['actual original task begin/run/observe/abandon SQL lifecycle',
             'SQL catalog upgrade/downgrade scripts and independent C superuser enforcement',
             'original Backend execution and user/database ticket binding',
@@ -166,4 +179,5 @@ def run_task_checks(controller, other, session_type, pg, socket, port, source, m
             'frozen result isolated from superseding task counters',
             'zero-resource reservation rollback, exit and expiry',
             'original task ERROR cleanup before/after DSM and worker publication',
-            'original ticket cancellation and zero-resource skip']
+            'original ticket cancellation and zero-resource skip',
+            'versioned response evidence upgrade/downgrade, authorization and signed ticket']

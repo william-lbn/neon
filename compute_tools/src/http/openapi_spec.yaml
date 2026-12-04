@@ -670,6 +670,10 @@ components:
         prewarm_time_ms:
           description: Time it takes to prewarm LFC state in Postgres
           type: integer
+        pageserver_acknowledged_pages:
+          description: Matched successful PageService replies for this exact task. Absence means the original response set is unconfirmed.
+          type: integer
+          minimum: 0
 
     LfcOffloadState:
       type: object

@@ -157,6 +157,32 @@ async fn abandon_original_prewarm(
     task::Receipt::parse(row.try_get::<_, &str>(0)?, ticket)
 }
 
+async fn read_original_page_responses(
+    client: &tokio_postgres::Client,
+    ticket: &task::Ticket,
+    total: u32,
+) -> Result<Option<u32>> {
+    let result = tokio::time::timeout(
+        LFC_CONTROL_TIMEOUT,
+        client.query_one(
+            "SELECT neon.get_prewarm_task_readback($1)::text",
+            &[&ticket.as_str()],
+        ),
+    )
+    .await
+    .context("waiting for original LFC page responses")?;
+    match result {
+        Ok(row) => task::parse_page_responses(row.try_get::<_, &str>(0)?, ticket, total),
+        // A mixed-version Compute may run with a pre-1.22 Neon extension.
+        Err(error)
+            if error.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_FUNCTION) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("reading original LFC page responses"),
+    }
+}
+
 async fn finish_lfc_connection(
     mut driver: JoinHandle<std::result::Result<(), tokio_postgres::Error>>,
     close_timeout: Duration,
@@ -614,6 +640,23 @@ impl ComputeNode {
             return Ok(LfcPrewarmState::Skipped);
         };
 
+        let pageserver_acknowledged_pages = select! {
+            biased;
+            _ = token.cancelled() => return Ok(LfcPrewarmState::Cancelled),
+            result = read_original_page_responses(client, ticket, total.try_into()?) => {
+                match result {
+                    Ok(pages) => pages,
+                    Err(_) => {
+                        warn!("original LFC page response evidence remains unconfirmed");
+                        None
+                    }
+                }
+            }
+        };
+        if token.is_cancelled() {
+            return Ok(LfcPrewarmState::Cancelled);
+        }
+
         Ok(LfcPrewarmState::Completed {
             total,
             prewarmed,
@@ -621,6 +664,7 @@ impl ComputeNode {
             state_download_time_ms,
             uncompress_time_ms,
             prewarm_time_ms,
+            pageserver_acknowledged_pages,
         })
     }
 

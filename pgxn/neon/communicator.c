@@ -112,6 +112,7 @@ static bool		timeout_signaled = false;
  * actively try to receive new getpage responses.
  */
 static bool		readpage_reentrant_guard = false;
+static bool		prewarm_response_set_interrupted;
 
 static void pagestore_timeout_handler(void);
 
@@ -905,8 +906,8 @@ prefetch_read(PrefetchRequest *slot)
  * Wait completion of previosly registered prefetch request.
  * Prefetch result should be placed in LFC by prefetch_wait_for.
  */
-bool
-communicator_prefetch_receive(BufferTag tag)
+LfcReadCompletion
+communicator_prewarm_receive(BufferTag tag)
 {
 	PrfHashEntry *entry;
 	PrefetchRequest hashkey;
@@ -914,13 +915,13 @@ communicator_prefetch_receive(BufferTag tag)
 	uint64 ring_index;
 	NeonRequestId request_id;
 	neon_request_lsns request_lsns;
-	bool stored;
+	LfcReadCompletion outcome;
 
 	Assert(readpage_reentrant_guard || AmPrewarmWorker); /* do not pump prefetch state in prewarm worker */
 	hashkey.buftag = tag;
 	entry = prfh_lookup(MyPState->prf_hash, &hashkey);
 	if (entry == NULL)
-		return false;
+		return LFC_READ_UNCONFIRMED;
 
 	/* 等待/中断可能重排 ring 或重建 hash，不能跨调用保留 entry 指针。
 	 * 固定原请求，回来后重新核实际 slot，不能消费后继或别的页面。 */
@@ -928,24 +929,39 @@ communicator_prefetch_receive(BufferTag tag)
 	request_id = entry->slot->reqid;
 	request_lsns = entry->slot->request_lsns;
 	if (!prefetch_wait_for(ring_index))
-		return false;
+		return LFC_READ_UNCONFIRMED;
 	NEON_INJECTION_POINT("neon-prewarm-before-consume");
 	if (ring_index < MyPState->ring_last || ring_index >= MyPState->ring_unused)
-		return false;
+		return LFC_READ_UNCONFIRMED;
 	slot = GetPrfSlot(ring_index);
 	if (slot->my_ring_index != ring_index || !BufferTagsEqual(&slot->buftag, &tag) ||
 		slot->reqid != request_id || slot->status != PRFS_RECEIVED ||
 		slot->request_lsns.request_lsn != request_lsns.request_lsn ||
 		slot->request_lsns.effective_request_lsn != request_lsns.effective_request_lsn ||
 		slot->request_lsns.not_modified_since != request_lsns.not_modified_since)
-		return false;
+		return LFC_READ_UNCONFIRMED;
 
 	/* 响应到达（包括错误回包）不等于已安装缓存。LFC 标记只有原写入
 	 * 在有效代次成功发布才置位；清理 slot 前冻结这一实际结果。 */
-	stored = slot->response != NULL && slot->response->tag == T_NeonGetPageResponse &&
-		(slot->flags & PRFSF_LFC) != 0;
+	outcome = slot->response != NULL && slot->response->tag == T_NeonGetPageResponse ?
+		((slot->flags & PRFSF_LFC) ? LFC_READ_INSTALLED : LFC_READ_ANSWERED) :
+		LFC_READ_UNCONFIRMED;
 	prefetch_set_unused(ring_index);
-	return stored;
+	return outcome;
+}
+
+/* Preserve the existing bool API for ordinary callers and component probes. */
+bool
+communicator_prefetch_receive(BufferTag tag)
+{
+	return communicator_prewarm_receive(tag) == LFC_READ_INSTALLED;
+}
+
+bool
+communicator_prewarm_response_set_intact(void)
+{
+	Assert(AmPrewarmWorker);
+	return !prewarm_response_set_interrupted;
 }
 
 /*
@@ -957,6 +973,12 @@ communicator_prefetch_receive(BufferTag tag)
 void
 prefetch_on_ps_disconnect(void)
 {
+	/* Flushing a lost connection can discard requests before their original
+	 * reply. Keep uncertainty sticky for this one-shot worker, even if the
+	 * native transport reconnects and returns the same page later. */
+	if (AmPrewarmWorker)
+		prewarm_response_set_interrupted = true;
+
 	MyPState->ring_flush = MyPState->ring_unused;
 
 	/* Nothing should cancel disconnect: we should not leave connection in opaque state */

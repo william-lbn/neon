@@ -1,4 +1,4 @@
-//! 原生回执只确认原预热管理器退出。不会证明物理 I/O 或授予资源降限。
+//! 原生任务退出和原始页面响应分别核验。两种回执均不授予资源降限。
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
@@ -134,6 +134,44 @@ impl Receipt {
     }
 }
 
+fn required_acknowledged_pages<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u32>, D::Error> {
+    Option::<u32>::deserialize(deserializer)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageResponses {
+    version: u8,
+    scope: String,
+    release_authorized: bool,
+    ticket: String,
+    #[serde(deserialize_with = "required_acknowledged_pages")]
+    acknowledged_pages: Option<u32>,
+}
+
+pub(super) fn parse_page_responses(
+    value: &str,
+    ticket: &Ticket,
+    total: u32,
+) -> Result<Option<u32>> {
+    ensure!(value.len() <= 4096, "oversized original LFC page receipt");
+    let receipt: PageResponses = serde_json::from_str(value)?;
+    ensure!(
+        receipt.version == 1
+            && receipt.scope == "original_prewarm_page_responses"
+            && !receipt.release_authorized
+            && receipt.ticket == ticket.as_str(),
+        "original LFC page receipt scope or identity differs"
+    );
+    ensure!(
+        receipt.acknowledged_pages.is_none_or(|pages| pages <= total),
+        "original LFC response count exceeds the task page count"
+    );
+    Ok(receipt.acknowledged_pages)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +179,58 @@ mod tests {
 
     fn ticket() -> Ticket {
         Ticket::parse(format!("0000000000000001:{}", "a".repeat(64))).unwrap()
+    }
+
+    fn page_responses() -> Value {
+        json!({"version":1,"scope":"original_prewarm_page_responses","release_authorized":false,
+            "ticket":ticket().as_str(),"acknowledged_pages":7})
+    }
+
+    #[test]
+    fn page_responses_distinguish_confirmed_zero_and_unknown() {
+        let mut response = page_responses();
+        assert_eq!(
+            parse_page_responses(&response.to_string(), &ticket(), 7).unwrap(),
+            Some(7)
+        );
+        response["acknowledged_pages"] = json!(0);
+        assert_eq!(
+            parse_page_responses(&response.to_string(), &ticket(), 7).unwrap(),
+            Some(0)
+        );
+        response["acknowledged_pages"] = Value::Null;
+        assert_eq!(
+            parse_page_responses(&response.to_string(), &ticket(), 7).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn page_responses_reject_stale_authorized_and_impossible_receipts() {
+        for (field, replacement) in [
+            ("version", json!(2)),
+            ("scope", json!("original_prewarmer_task")),
+            ("ticket", json!(format!("0000000000000002:{}", "a".repeat(64)))),
+            ("release_authorized", json!(true)),
+            ("acknowledged_pages", json!(8)),
+            ("acknowledged_pages", json!(-1)),
+        ] {
+            let mut response = page_responses();
+            response[field] = replacement;
+            assert!(parse_page_responses(&response.to_string(), &ticket(), 7).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn page_responses_reject_missing_duplicate_and_extra_fields() {
+        let mut response = page_responses();
+        response.as_object_mut().unwrap().remove("acknowledged_pages");
+        assert!(parse_page_responses(&response.to_string(), &ticket(), 7).is_err());
+        let value = page_responses().to_string();
+        let truncated = value.strip_suffix('}').unwrap();
+        for extra in [r#","acknowledged_pages":7}"#, r#","quiescent":true}"#] {
+            assert!(parse_page_responses(&format!("{truncated}{extra}"), &ticket(), 7).is_err());
+        }
     }
 
     fn stopped() -> Value {

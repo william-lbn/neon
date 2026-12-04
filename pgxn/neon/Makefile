@@ -80,6 +80,8 @@ DATA = \
 	neon--1.19--1.18.sql \
 	neon--1.20--1.21.sql \
 	neon--1.21--1.20.sql \
+	neon--1.21--1.22.sql \
+	neon--1.22--1.21.sql \
 	neon--1.19--1.20.sql \
 	neon--1.20--1.19.sql \
 	neon--1.17--1.16.sql \

@@ -89,17 +89,23 @@ probe_receive(shardno_t shard)
     /* 构造受控协议字节，响应大小和柔性数组由产品原解包器负责。 */
     initStringInfo(&wire);
     pq_sendbyte(&wire, mode == 1 ? T_NeonErrorResponse : T_NeonGetPageResponse);
-    pq_sendint64(&wire, request.hdr.reqid);
-    pq_sendint64(&wire, request.hdr.lsn);
-    pq_sendint64(&wire, request.hdr.not_modified_since);
+    if (neon_protocol_version >= 3)
+    {
+        pq_sendint64(&wire, request.hdr.reqid);
+        pq_sendint64(&wire, request.hdr.lsn);
+        pq_sendint64(&wire, request.hdr.not_modified_since);
+    }
     if (mode == 3)
     {
         char page[BLCKSZ];
-        pq_sendint32(&wire, NInfoGetSpcOid(request.rinfo));
-        pq_sendint32(&wire, NInfoGetDbOid(request.rinfo));
-        pq_sendint32(&wire, NInfoGetRelNumber(request.rinfo));
-        pq_sendbyte(&wire, request.forknum);
-        pq_sendint32(&wire, request.blkno);
+        if (neon_protocol_version >= 3)
+        {
+            pq_sendint32(&wire, NInfoGetSpcOid(request.rinfo));
+            pq_sendint32(&wire, NInfoGetDbOid(request.rinfo));
+            pq_sendint32(&wire, NInfoGetRelNumber(request.rinfo));
+            pq_sendbyte(&wire, request.forknum);
+            pq_sendint32(&wire, request.blkno);
+        }
         memset(page, (request.blkno % 251) + 1, sizeof(page));
         pq_sendbytes(&wire, page, sizeof(page));
     }
