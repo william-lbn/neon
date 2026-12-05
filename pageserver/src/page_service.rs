@@ -1816,7 +1816,7 @@ impl PageServerHandler {
             }
         }
 
-        let io_concurrency = IoConcurrency::spawn_from_conf(
+        let (io_concurrency, io_completion) = IoConcurrency::spawn_with_completion_from_conf(
             self.get_vectored_concurrent_io,
             match self.gate_guard.try_clone() {
                 Ok(guard) => guard,
@@ -1895,15 +1895,28 @@ impl PageServerHandler {
             }
         };
 
-        debug!("pagestream subprotocol shut down cleanly");
-
         pgb.unsplit(pgb_reader)
             .context("implementation error: unsplit pgb")?;
 
         let replaced = self.timeline_handles.replace(timeline_handles);
         assert!(replaced.is_none());
 
-        result
+        // COPYBOTH 退出后，已提交的本地读取仍可能由 sidecar 执行。
+        // 串行和流水线两条路径都已交还各自的发送端，此处等待本地读取退出。
+        let io_result = match io_completion {
+            Some(sidecar) => tokio::select! {
+                biased;
+                joined = sidecar => joined
+                    .context("pagestream local read sidecar did not finish")
+                    .map_err(QueryError::Other),
+                _ = self.cancel.cancelled() => Err(QueryError::Shutdown),
+            },
+            None => Ok(()),
+        };
+        if io_result.is_ok() {
+            debug!("pagestream subprotocol ended after local reads settled");
+        }
+        result.and(io_result)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -368,16 +368,30 @@ impl IoConcurrency {
     }
 
     pub fn spawn_from_conf(conf: GetVectoredConcurrentIo, gate_guard: GateGuard) -> IoConcurrency {
+        Self::spawn_with_completion_from_conf(conf, gate_guard).0
+    }
+
+    /// 需要区分连接退出与已提交本地读取结清的调用方保留原 sidecar 句柄。
+    pub(crate) fn spawn_with_completion_from_conf(
+        conf: GetVectoredConcurrentIo,
+        gate_guard: GateGuard,
+    ) -> (Self, Option<tokio::task::JoinHandle<()>>) {
         let selected = match conf {
             GetVectoredConcurrentIo::Sequential => SelectedIoConcurrency::Sequential,
             GetVectoredConcurrentIo::SidecarTask => SelectedIoConcurrency::SidecarTask(gate_guard),
         };
-        Self::spawn(selected)
+        Self::spawn_with_completion(selected)
     }
 
     pub(crate) fn spawn(io_concurrency: SelectedIoConcurrency) -> Self {
+        Self::spawn_with_completion(io_concurrency).0
+    }
+
+    fn spawn_with_completion(
+        io_concurrency: SelectedIoConcurrency,
+    ) -> (Self, Option<tokio::task::JoinHandle<()>>) {
         match io_concurrency {
-            SelectedIoConcurrency::Sequential => IoConcurrency::Sequential,
+            SelectedIoConcurrency::Sequential => (IoConcurrency::Sequential, None),
             SelectedIoConcurrency::SidecarTask(gate_guard) => {
                 let (ios_tx, ios_rx) = tokio::sync::mpsc::unbounded_channel();
                 static TASK_ID: AtomicUsize = AtomicUsize::new(0);
@@ -386,7 +400,7 @@ impl IoConcurrency {
                 let span =
                     tracing::info_span!(parent: None, "IoConcurrency_sidecar", task_id = task_id);
                 trace!(task_id, "spawning sidecar task");
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     trace!("start");
                     scopeguard::defer!{ trace!("end") };
                     type IosRx = tokio::sync::mpsc::UnboundedReceiver<IoFuture>;
@@ -467,7 +481,7 @@ impl IoConcurrency {
                     }
                     drop(gate_guard); // drop it right before we exit
                 }.instrument(span));
-                IoConcurrency::SidecarTask { task_id, ios_tx }
+                (IoConcurrency::SidecarTask { task_id, ios_tx }, Some(task))
             }
         }
     }
@@ -1277,6 +1291,51 @@ mod tests2 {
 
     use super::*;
     use crate::tenant::storage_layer::IoConcurrency;
+
+    #[tokio::test]
+    async fn pagestream_sidecar_completion_follows_all_submitted_reads() {
+        let gate = utils::sync::gate::Gate::default();
+        let (mut io, completion) = IoConcurrency::spawn_with_completion_from_conf(
+            GetVectoredConcurrentIo::SidecarTask,
+            gate.enter().unwrap(),
+        );
+        let mut completion = completion.unwrap();
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (allow_finish, allow_finish_rx) = tokio::sync::oneshot::channel();
+        io.spawn_io(async move {
+            entered.send(()).unwrap();
+            allow_finish_rx.await.unwrap();
+        })
+        .await;
+        entered_rx.await.unwrap();
+
+        // 原通道关闭后，仍在执行的原读取继续占用 sidecar。
+        drop(io);
+        assert!(futures::poll!(&mut completion).is_pending());
+        allow_finish.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), completion)
+            .await
+            .unwrap()
+            .unwrap();
+        gate.close().await;
+    }
+
+    #[tokio::test]
+    async fn pagestream_sidecar_failure_cannot_confirm_settlement() {
+        let gate = utils::sync::gate::Gate::default();
+        let (mut io, completion) = IoConcurrency::spawn_with_completion_from_conf(
+            GetVectoredConcurrentIo::SidecarTask,
+            gate.enter().unwrap(),
+        );
+        io.spawn_io(async { panic!("故意中断原读取"); }).await;
+        drop(io);
+        let join = tokio::time::timeout(std::time::Duration::from_secs(5), completion.unwrap())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(join.is_panic());
+        gate.close().await;
+    }
 
     /// TODO: currently this test relies on manual visual inspection of the --no-capture output.
     /// Should look like so:
