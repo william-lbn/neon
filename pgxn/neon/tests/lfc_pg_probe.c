@@ -243,7 +243,7 @@ Datum
 lfc_test_network_mode(PG_FUNCTION_ARGS)
 {
     int mode = PG_GETARG_INT32(0);
-    if (mode < 0 || mode > 4)
+    if (mode < 0 || mode > 5)
         elog(ERROR, "invalid isolated prefetch mode");
     LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
     probe_grants->network_mode = mode;

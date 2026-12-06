@@ -965,6 +965,19 @@ communicator_prewarm_response_set_intact(void)
 }
 
 /*
+ * A managed worker owns a fixed original response set. Once its PageStream
+ * breaks, a replacement connection cannot complete that response set.
+ */
+void
+prefetch_check_original_prewarm_connection(void)
+{
+	if (AmPrewarmWorker && prewarm_frozen_slots != 0 && prewarm_response_set_interrupted)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("original prewarm PageStream was disconnected")));
+}
+
+/*
  * Disconnect hook - drop prefetches when the connection drops
  *
  * If we don't remove the failed prefetches, we'd be serving incorrect
@@ -1114,10 +1127,12 @@ prefetch_do_request(PrefetchRequest *slot, neon_request_lsns *force_request_lsns
 	Assert(slot->response == NULL);
 	Assert(slot->my_ring_index == MyPState->ring_unused);
 
-	while (!page_server->send(slot->shard_no, (NeonRequest *) &request))
+	for (;;)
 	{
+		prefetch_check_original_prewarm_connection();
+		if (page_server->send(slot->shard_no, (NeonRequest *) &request))
+			break;
 		Assert(mySlotNo == MyPState->ring_unused);
-		/* loop */
 	}
 	slot->reqid = request.hdr.reqid;
 

@@ -233,6 +233,7 @@ typedef struct
 } page_server_api;
 
 extern void prefetch_on_ps_disconnect(void);
+extern void prefetch_check_original_prewarm_connection(void);
 
 extern page_server_api *page_server;
 

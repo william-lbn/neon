@@ -21,7 +21,7 @@ def gone(pid):
     raise AssertionError('original PG Backend remains alive')
 
 
-def run(root, fixture, major):
+def run(root, fixture, major, *, disconnect_only=False):
     source = Path(__file__).resolve().parent.parent
     installed = Path(os.environ[f'NEON_TEST_PG_PREFIX_{major}']).resolve()
     pg = fixture/f'pg{major}'
@@ -89,7 +89,8 @@ def run(root, fixture, major):
             ('static_fence', 'text', 'jsonb', 'neon_dsg_fence_issuer'),
             ('lfc_test_fill', 'integer', 'boolean', 'lfc_test_fill'),
             ('lfc_test_manifest', '', 'bytea', 'lfc_test_manifest'),
-            ('lfc_test_network_mode', 'integer', 'void', 'lfc_test_network_mode')]:
+            ('lfc_test_network_mode', 'integer', 'void', 'lfc_test_network_mode'),
+            ('lfc_test_network_requests', '', 'integer', 'lfc_test_network_requests')]:
             c.query(f'CREATE FUNCTION {name}({args}) RETURNS {returns} AS {quote(str(module))},{quote(symbol)} LANGUAGE C')
         c.query("CREATE FUNCTION static_error(statement text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN EXECUTE statement; RETURN '00000'; "
                 "EXCEPTION WHEN query_canceled THEN RETURN SQLSTATE; WHEN OTHERS THEN RETURN SQLSTATE; END $$")
@@ -143,6 +144,34 @@ def run(root, fixture, major):
         assert not applied['observed']['release_authorized'] and not applied['observed']['kernel_release_proven']
         assert c.query('SELECT lfc_test_fill(1000)') == ['t']
         checks.append('original_native_first_allocation_from_cold_without_release_credit')
+
+        if disconnect_only:
+            c.query('SELECT lfc_test_network_mode(5)')
+            actor = session()
+            pid = int(actor.query('SELECT pg_backend_pid()')[0])
+            ticket = actor.query('SELECT neon.begin_prewarm_task()')[0]
+            prewarm = 'SELECT neon.prewarm_local_cache_task(lfc_test_manifest(),'+quote(ticket)+',1)'
+            assert error(prewarm, actor) == 'XX000'
+            assert c.query('SELECT lfc_test_network_requests()') == ['1']
+            stopped = json.loads(c.query('SELECT neon.get_prewarm_task('+quote(ticket)+')')[0])
+            assert stopped['state'] == 'stopped' and stopped['quiescent'], stopped
+            assert stopped['counters']['prewarmed_pages'] == 0 and not stopped['release_authorized'], stopped
+            actor.close()
+            gone(pid)
+
+            c.query('SELECT lfc_test_network_mode(3)')
+            successor = session()
+            ticket = successor.query('SELECT neon.begin_prewarm_task()')[0]
+            prewarm = 'SELECT neon.prewarm_local_cache_task(lfc_test_manifest(),'+quote(ticket)+',1)'
+            recovered = json.loads(successor.query(prewarm)[0])
+            assert recovered['state'] == 'stopped' and recovered['quiescent'], recovered
+            assert recovered['counters']['prewarmed_pages'] == 7, recovered
+            result = {'major': major, 'status': 'PASS',
+                      'checks': ['managed_original_disconnect_fails_before_transport_retry',
+                                 'new_original_reservation_can_complete_after_disconnect']}
+            (root/f'evidence/{fixture.name}-pg{major}.json').write_text(json.dumps(result,indent=2)+'\n')
+            print(json.dumps(result), flush=True)
+            return
 
         provider = json.loads(c.query('SELECT neon.neon_dsg_provider_cost()')[0])
         assert provider['supported'] and provider['provider_cost_api_version'] == 1

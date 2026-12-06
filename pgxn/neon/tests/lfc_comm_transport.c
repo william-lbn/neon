@@ -59,6 +59,11 @@ probe_send(shardno_t shard, NeonRequest *request)
                       10L, PG_WAIT_EXTENSION);
             ResetLatch(MyLatch);
         }
+    if (mode == 5)
+    {
+        prefetch_on_ps_disconnect();
+        return false;
+    }
     if (probe_sent - probe_received >= lengthof(probe_requests))
         elog(ERROR, "isolated Page API exceeded bounded original requests");
     request->reqid = ((uint64) MyProcPid << 32) | ++probe_request_id;

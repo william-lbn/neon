@@ -1146,7 +1146,7 @@ pageserver_send(shardno_t shard_no, NeonRequest *request)
 	{
 		neon_shard_log(shard_no, LOG, "pageserver_send disconnect bad connection");
 		pageserver_disconnect(shard_no);
-		pageserver_conn = NULL;
+		prefetch_check_original_prewarm_connection();
 	}
 
 	request->reqid = GENERATE_REQUEST_ID();
