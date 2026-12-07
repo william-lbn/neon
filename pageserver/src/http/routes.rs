@@ -260,8 +260,44 @@ async fn prewarm_origin(request: Request<Body>, _: CancellationToken) -> Result<
     }))
 }
 
+fn prewarm_attached_generation(
+    state: &State,
+    shard: TenantShardId,
+    timeline: TimelineId,
+) -> Result<u32, ApiError> {
+    let tenant = state.tenant_manager.get_attached_tenant_shard(shard)?;
+    if !tenant.is_active() {
+        return Err(ApiError::ResourceUnavailable("original prewarm shard is not active".into()));
+    }
+    tenant.get_timeline(timeline, true)?;
+    let generation: Option<u32> = tenant.get_generation().into();
+    generation.ok_or_else(|| ApiError::Conflict("original prewarm shard has no attachment generation".into()))
+}
+
+async fn prewarm_placement(
+    request: Request<Body>,
+    _: CancellationToken,
+) -> Result<Response<Body>, ApiError> {
+    require_prewarm_manager(&request)?;
+    let shard: TenantShardId = parse_request_param(&request, "tenant_shard_id")?;
+    let timeline: TimelineId = parse_request_param(&request, "timeline_id")?;
+    let generation = prewarm_attached_generation(get_state(&request), shard, timeline)?;
+    json_response(StatusCode::OK, json!({
+        "provider_origin": crate::prewarm::REGISTRY.origin(),
+        "node_id": get_config(&request).id,
+        "tenant_shard": shard,
+        "timeline_id": timeline,
+        "generation": generation,
+    }))
+}
+
 async fn prewarm_register(request: Request<Body>, cancel: CancellationToken) -> Result<Response<Body>, ApiError> {
-    let grant = prewarm_json(request, &cancel).await?;
+    let state = request.data::<Arc<State>>().expect("prewarm router state").clone();
+    let grant: crate::prewarm::Grant = prewarm_json(request, &cancel).await?;
+    let generation = prewarm_attached_generation(&state, grant.binding.tenant_shard, grant.binding.timeline_id)?;
+    if generation != grant.binding.generation {
+        return Err(ApiError::Conflict("original prewarm shard attachment changed".into()));
+    }
     json_response(StatusCode::OK, crate::prewarm::REGISTRY.register(grant)?)
 }
 
@@ -4134,6 +4170,7 @@ pub fn make_router(
     {
         router = router
             .get("/v1/dsga/prewarm/origin", |r| api_handler(r, prewarm_origin))
+            .get("/v1/dsga/prewarm/placement/:tenant_shard_id/:timeline_id", |r| api_handler(r, prewarm_placement))
             .post("/v1/dsga/prewarm/register", |r| api_handler(r, prewarm_register))
             .post("/v1/dsga/prewarm/observe", |r| api_handler(r, prewarm_observe))
             .post("/v1/dsga/prewarm/finish", |r| api_handler(r, prewarm_finish))
