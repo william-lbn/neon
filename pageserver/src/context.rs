@@ -107,6 +107,9 @@ use tracing_utils::perf_span::{PerfInstrument, PerfSpan};
 
 use tracing::{Dispatch, Span};
 
+pub(crate) mod pagestream_downloads;
+use pagestream_downloads::{LayerDownload, PageStreamDownloads};
+
 // The main structure of this module, see module-level comment.
 pub struct RequestContext {
     task_kind: TaskKind,
@@ -115,6 +118,7 @@ pub struct RequestContext {
     page_content_kind: PageContentKind,
     read_path_debug: bool,
     scope: Scope,
+    pagestream_downloads: Option<PageStreamDownloads>,
     perf_span: Option<PerfSpan>,
     perf_span_dispatch: Option<Dispatch>,
 }
@@ -271,6 +275,7 @@ impl RequestContextBuilder {
                 page_content_kind: PageContentKind::Unknown,
                 read_path_debug: false,
                 scope: Scope::new_global(),
+                pagestream_downloads: None,
                 perf_span: None,
                 perf_span_dispatch: None,
             },
@@ -314,6 +319,11 @@ impl RequestContextBuilder {
 
     pub(crate) fn scope(mut self, s: Scope) -> Self {
         self.inner.scope = s;
+        self
+    }
+
+    pub(crate) fn pagestream_downloads(mut self, downloads: PageStreamDownloads) -> Self {
+        self.inner.pagestream_downloads = Some(downloads);
         self
     }
 
@@ -380,6 +390,7 @@ impl RequestContext {
             page_content_kind: self.page_content_kind,
             read_path_debug: self.read_path_debug,
             scope: self.scope.clone(),
+            pagestream_downloads: self.pagestream_downloads.clone(),
             perf_span: self.perf_span.clone(),
             perf_span_dispatch: self.perf_span_dispatch.clone(),
         }
@@ -401,6 +412,13 @@ impl RequestContext {
         RequestContextBuilder::new(task_kind)
             .download_behavior(download_behavior)
             .root()
+    }
+
+    pub(crate) fn begin_pagestream_download(&self) -> Result<Option<LayerDownload>, ()> {
+        self.pagestream_downloads
+            .as_ref()
+            .map(PageStreamDownloads::begin)
+            .transpose()
     }
 
     /// Create a detached child context for a task that may outlive `self`.

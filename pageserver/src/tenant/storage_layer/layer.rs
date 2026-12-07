@@ -1147,9 +1147,13 @@ impl LayerInner {
             .gate
             .enter()
             .map_err(|_| DownloadError::DownloadCancelled)?;
+        let download = ctx
+            .begin_pagestream_download()
+            .map_err(|_| DownloadError::DownloadCancelled)?;
 
         Self::spawn(
             async move {
+                let mut download = download;
                 let _guard = guard;
 
                 // now that we have commited to downloading, send out an update to:
@@ -1166,6 +1170,9 @@ impl LayerInner {
                     .unwrap();
 
                 let res = this.download_and_init(timeline, permit, &ctx).await;
+                if let (Some(download), Ok(_)) = (&mut download, &res) {
+                    download.complete();
+                }
 
                 if let Err(res) = tx.send(res) {
                     match res {

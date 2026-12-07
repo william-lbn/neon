@@ -66,6 +66,7 @@ use utils::{failpoint_support, span_record};
 use crate::auth::check_permission;
 use crate::basebackup::{self, BasebackupError};
 use crate::config::PageServerConf;
+use crate::context::pagestream_downloads::PageStreamDownloads;
 use crate::context::{
     DownloadBehavior, PerfInstrumentFutureExt, RequestContext, RequestContextBuilder,
 };
@@ -1860,6 +1861,15 @@ impl PageServerHandler {
             tracing::field::debug(&hold_gc_cutoff_guard),
         );
 
+        const DOWNLOAD_TRACE: &str = "pageserver::page_service::pagestream_downloads";
+        let downloads = tracing::enabled!(target: DOWNLOAD_TRACE, tracing::Level::DEBUG)
+            .then(|| (uuid::Uuid::new_v4(), PageStreamDownloads::default()));
+        let ctx = match &downloads {
+            Some((_, downloads)) => RequestContextBuilder::from(&ctx)
+                .pagestream_downloads(downloads.clone())
+                .attached_child(),
+            None => ctx,
+        };
         let request_span = info_span!("request");
         let ((pgb_reader, timeline_handles), result) = match self.pipelining_config.clone() {
             PageServicePipeliningConfig::Pipelined(pipelining_config) => {
@@ -1915,6 +1925,16 @@ impl PageServerHandler {
         };
         if io_result.is_ok() {
             debug!("pagestream subprotocol ended after local reads settled");
+        }
+        if let (Ok(()), Some((stream_id, downloads))) = (&io_result, downloads) {
+            let clean_copy_end = result.is_ok();
+            downloads.seal(move |summary| {
+                debug!(target: DOWNLOAD_TRACE, %tenant_id, %timeline_id, %stream_id, clean_copy_end,
+                    layer_downloads_started = summary.started,
+                    layer_downloads_initialized = summary.initialized,
+                    layer_downloads_unconfirmed = summary.started - summary.initialized,
+                    "pagestream originated layer download tasks exited");
+            });
         }
         result.and(io_result)
     }

@@ -843,6 +843,69 @@ async fn evict_and_wait_does_not_wait_for_download() {
     layer.evict_and_wait(FOREVER).await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn original_stream_accounts_for_download_after_requester_disconnect() {
+    use crate::context::pagestream_downloads::PageStreamDownloads;
+
+    let h = TenantHarness::create("original_stream_download")
+        .await
+        .unwrap();
+    let (tenant, ctx) = h.load().await;
+    let timeline = tenant
+        .create_test_timeline(
+            TimelineId::generate(),
+            Lsn(0x10),
+            PgMajorVersion::PG14,
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let layer = timeline
+        .layers
+        .read(LayerManagerLockHolder::Testing)
+        .await
+        .likely_resident_layers()
+        .next()
+        .unwrap()
+        .clone();
+
+    layer.evict_and_wait(FOREVER).await.unwrap();
+    let downloads = PageStreamDownloads::default();
+    let ctx = RequestContextBuilder::from(&ctx.with_scope_timeline(&timeline))
+        .download_behavior(DownloadBehavior::Download)
+        .pagestream_downloads(downloads.clone())
+        .attached_child();
+    let (download_can_continue, barrier) = completion::channel();
+    let (arrival, download_arrived) = completion::channel();
+    layer.enable_failpoint(Failpoint::WaitBeforeDownloading(Some(arrival), barrier));
+    let span = h.span();
+    let download_span = span.in_scope(|| tracing::info_span!("downloading", timeline_id = 1));
+    {
+        let mut download = std::pin::pin!(
+            layer
+                .0
+                .get_or_maybe_download(true, &ctx)
+                .instrument(download_span)
+        );
+        tokio::time::timeout(ADVANCE, &mut download)
+            .await
+            .expect_err("download must remain parked");
+        download_arrived.wait().await;
+    }
+    let (reported, mut report) = tokio::sync::oneshot::channel();
+    downloads.seal(move |result| assert!(reported.send(result).is_ok()));
+    assert!(matches!(
+        report.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(!layer.is_likely_resident());
+
+    drop(download_can_continue);
+    let result = report.await.unwrap();
+    assert_eq!((result.started, result.initialized), (1, 1));
+    assert!(layer.is_likely_resident());
+}
+
 /// Asserts that there is no miscalculation when Layer is dropped while it is being kept resident,
 /// which is the last value.
 ///
