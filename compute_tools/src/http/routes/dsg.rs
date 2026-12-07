@@ -45,6 +45,7 @@ pub(in crate::http) fn router(compute_id: String, jwks: JwkSet) -> Router<Arc<Co
         .route("/dsg/v1/cache/lfc", get(lfc_allocation_state))
         .route("/dsg/v1/cache/prewarm", get(prewarm::origin).post(prewarm::start))
         .route("/dsg/v1/cache/prewarm/status", post(prewarm::status))
+        .route("/dsg/v1/cache/prewarm/provider-plan", post(prewarm::provider_plan))
         .route("/dsg/v1/cache/prewarm/cancel", post(prewarm::cancel))
         .route("/dsg/v1/cache/lfc/allocate", post(lfc_allocate))
         .route("/dsg/v1/cache/lfc/status", post(lfc_allocation_status))

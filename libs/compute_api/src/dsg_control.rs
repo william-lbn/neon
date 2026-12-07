@@ -11,6 +11,8 @@ use std::str::FromStr;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use utils::id::{TenantId, TimelineId};
+use utils::shard::{ShardCount, ShardIndex, ShardStripeSize};
 
 pub const DSG_CONTROL_PROTOCOL_VERSION: u32 = 1;
 /// 对应当前PG17协调器的一次等待上限；不表示可强行中断内核Provider调用。
@@ -202,6 +204,48 @@ impl DsgOperationKey {
         );
         Ok(())
     }
+}
+
+/// 原任务许可绑定使用固定二进制顺序，不依赖 JSON 字段顺序或语言的整数编码。
+/// 仅可信服务从实际 Compute scope 构造，摘要不能代替资格或签名。
+pub fn prewarm_provider_operation_digest(
+    key: &DsgOperationKey,
+    compute_origin: &[u8; 16],
+    tenant_id: TenantId,
+    timeline_id: TimelineId,
+    count: ShardCount,
+    stripe_size: Option<ShardStripeSize>,
+    shards: &[ShardIndex],
+) -> Result<String> {
+    key.validate()?;
+    ensure!(*compute_origin != [0; 16], "invalid original prewarm origin");
+    ensure!(
+        shards.len() == usize::from(count.count())
+            && count.is_unsharded() == stripe_size.is_none()
+            && stripe_size.is_none_or(|stripe| stripe.0 > 0)
+            && shards.iter().enumerate().all(|(index, shard)| {
+                shard.shard_count == count && usize::from(shard.shard_number.0) == index
+            }),
+        "incomplete original prewarm shard layout"
+    );
+    let mut digest = Sha256::new();
+    digest.update(b"neon-dsga-prewarm-provider-intent-v1\0");
+    digest.update(compute_origin);
+    digest.update(tenant_id.as_ref());
+    digest.update(timeline_id.as_ref());
+    for name in [&key.instance.vm_uid, &key.instance.compute_instance_id] {
+        // Validate has already bounded the identifier length to 128 ASCII bytes.
+        digest.update([name.len() as u8]);
+        digest.update(name.as_bytes());
+    }
+    digest.update(key.instance.pg_boot_id.get().to_be_bytes());
+    digest.update(key.issuer_epoch.get().to_be_bytes());
+    digest.update(key.revision.get().to_be_bytes());
+    digest.update(key.operation_id.to_be_bytes());
+    digest.update([count.literal()]);
+    digest.update(stripe_size.map_or(0, |stripe| stripe.0).to_be_bytes());
+    // The exact complete ordered set is validated above and implied by count.
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 // 仅供本crate中已完成语义校验的固定控制schema；不是通用JSON规范化或签名。

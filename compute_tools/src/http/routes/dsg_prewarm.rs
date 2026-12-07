@@ -4,11 +4,13 @@ use std::{sync::Arc, time::Duration};
 use axum::{Extension, extract::State, response::Response};
 use compute_api::{
     dsg_auth::DsgHttpClaims,
-    dsg_control::{DsgInstanceIdentity, DsgOperationKey},
+    dsg_control::{DsgInstanceIdentity, DsgOperationKey, prewarm_provider_operation_digest},
     dsg_state::DsgSnapshot,
 };
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
+use utils::id::{TenantId, TimelineId};
+use utils::shard::{ShardCount, ShardIndex, ShardStripeSize};
 use uuid::Uuid;
 
 use crate::{
@@ -30,6 +32,20 @@ struct Origin {
     protocol_version: u32,
     origin: Uuid,
     instance: DsgInstanceIdentity,
+}
+
+#[derive(Serialize)]
+struct ProviderPlan {
+    protocol_version: u32,
+    scope: &'static str,
+    origin: Uuid,
+    key: DsgOperationKey,
+    operation_digest: String,
+    tenant_id: TenantId,
+    timeline_id: TimelineId,
+    shard_count: ShardCount,
+    stripe_size: Option<ShardStripeSize>,
+    shards: Vec<ShardIndex>,
 }
 
 #[derive(Serialize)]
@@ -108,6 +124,82 @@ pub(super) async fn origin(
     }
 }
 
+fn build_provider_plan(
+    intent: Intent,
+    tenant_id: TenantId,
+    timeline_id: TimelineId,
+    shard_count: ShardCount,
+    stripe_size: Option<ShardStripeSize>,
+    mut shards: Vec<ShardIndex>,
+) -> anyhow::Result<ProviderPlan> {
+    shards.sort_unstable();
+    let operation_digest = prewarm_provider_operation_digest(
+        &intent.key,
+        intent.origin.as_bytes(),
+        tenant_id,
+        timeline_id,
+        shard_count,
+        stripe_size,
+        &shards,
+    )?;
+    Ok(ProviderPlan {
+        protocol_version: 1,
+        scope: "compute_prewarm_provider_plan",
+        origin: intent.origin,
+        key: intent.key,
+        operation_digest,
+        tenant_id,
+        timeline_id,
+        shard_count,
+        stripe_size,
+        shards,
+    })
+}
+
+pub(super) async fn provider_plan(
+    State(compute): State<Arc<ComputeNode>>,
+    Extension(claims): Extension<DsgHttpClaims>,
+    Json(intent): Json<Intent>,
+) -> Response {
+    if let Err(code) = authorize(&intent, &claims, true) {
+        return JsonResponse::error(code, "invalid original prewarm provider plan identity");
+    }
+    let lifecycle = compute.dsg_suspension.read().await;
+    if *lifecycle {
+        return JsonResponse::error(StatusCode::CONFLICT, "original Compute is suspending");
+    }
+    match current_owner(&compute, &claims).await {
+        Ok(owner) if owner.admission_open && owner.instance == intent.key.instance => {}
+        Ok(_) => return JsonResponse::error(StatusCode::CONFLICT, "original PG is not open"),
+        Err(response) => return response,
+    }
+    let state = compute.state.lock().unwrap();
+    if state.lfc_prewarm_origin != intent.origin {
+        return JsonResponse::error(StatusCode::CONFLICT, "original Compute process changed");
+    }
+    let Some(spec) = state.pspec.as_ref() else {
+        return JsonResponse::error(StatusCode::SERVICE_UNAVAILABLE, "original Compute scope unavailable");
+    };
+    let storage = &spec.pageserver_conninfo;
+    if storage.shards.values().any(|shard| {
+        !shard.pageservers.iter().any(|target| target.libpq_url.is_some())
+    }) {
+        return JsonResponse::error(StatusCode::CONFLICT, "original page transport unavailable");
+    }
+    let plan = build_provider_plan(
+        intent,
+        spec.tenant_id,
+        spec.timeline_id,
+        storage.shard_count,
+        storage.stripe_size,
+        storage.shards.keys().copied().collect(),
+    );
+    match plan {
+        Ok(plan) => JsonResponse::success(StatusCode::OK, plan),
+        Err(_) => JsonResponse::error(StatusCode::CONFLICT, "original storage layout differs"),
+    }
+}
+
 pub(super) async fn start(
     State(compute): State<Arc<ComputeNode>>,
     Extension(claims): Extension<DsgHttpClaims>,
@@ -170,6 +262,7 @@ mod tests {
     use super::*;
     use compute_api::dsg_control::DsgUint64;
     use serde_json::json;
+    use utils::shard::ShardNumber;
 
     fn request() -> Intent {
         serde_json::from_value(json!({
@@ -188,6 +281,33 @@ mod tests {
             "vm_uid":"original-vm", "compute_instance_id":"original-compute", "issuer_epoch":"3",
             "exp":130, "nbf":100
         })).unwrap()
+    }
+
+    #[test]
+    fn managed_prewarm_provider_plan_freezes_original_storage_layout() {
+        let tenant: TenantId = "11111111111111111111111111111111".parse().unwrap();
+        let timeline: TimelineId = "22222222222222222222222222222222".parse().unwrap();
+        let shard_count = ShardCount(2);
+        let zero = ShardIndex { shard_number: ShardNumber(0), shard_count };
+        let one = ShardIndex { shard_number: ShardNumber(1), shard_count };
+        let stripe = Some(ShardStripeSize(64));
+        let reversed = build_provider_plan(request(), tenant, timeline, shard_count, stripe, vec![one, zero]).unwrap();
+        let ordered = build_provider_plan(request(), tenant, timeline, shard_count, stripe, vec![zero, one]).unwrap();
+        assert_eq!(reversed.operation_digest, ordered.operation_digest);
+        assert_eq!(reversed.shards, vec![zero, one]);
+        assert_eq!(reversed.operation_digest.len(), 64);
+        assert_eq!(reversed.scope, "compute_prewarm_provider_plan");
+        assert!(build_provider_plan(request(), tenant, timeline, shard_count, stripe, vec![zero, zero]).is_err());
+        let different_stripe = build_provider_plan(
+            request(), tenant, timeline, shard_count, Some(ShardStripeSize(128)), vec![zero, one],
+        ).unwrap();
+        assert_ne!(different_stripe.operation_digest, ordered.operation_digest);
+        let mut other_operation = request();
+        other_operation.key.instance.pg_boot_id = DsgUint64::new(743);
+        let other = build_provider_plan(other_operation, tenant, timeline, shard_count, stripe, vec![zero, one]).unwrap();
+        assert_ne!(other.operation_digest, ordered.operation_digest);
+        let foreign = build_provider_plan(request(), tenant, TimelineId::generate(), shard_count, stripe, vec![zero, one]).unwrap();
+        assert_ne!(foreign.operation_digest, ordered.operation_digest);
     }
 
     #[test]
