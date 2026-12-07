@@ -112,6 +112,20 @@ impl SwappableJwtAuth {
     ) -> std::result::Result<TokenData<D>, AuthError> {
         self.0.load().decode(token)
     }
+
+    pub fn decode_for_audience<D: DeserializeOwned>(
+        &self,
+        token: &str,
+        audience: &str,
+    ) -> std::result::Result<TokenData<D>, AuthError> {
+        let auth = self.0.load();
+        let mut validation = auth.validation.clone();
+        validation.set_audience(&[audience]);
+        validation.set_required_spec_claims(&["aud", "exp"]);
+        validation.validate_nbf = true;
+        validation.leeway = 0;
+        auth.decode_with_validation(token, &validation)
+    }
 }
 
 impl std::fmt::Debug for SwappableJwtAuth {
@@ -188,9 +202,17 @@ impl JwtAuth {
         &self,
         token: &str,
     ) -> std::result::Result<TokenData<D>, AuthError> {
+        self.decode_with_validation(token, &self.validation)
+    }
+
+    fn decode_with_validation<D: DeserializeOwned>(
+        &self,
+        token: &str,
+        validation: &Validation,
+    ) -> std::result::Result<TokenData<D>, AuthError> {
         let mut res = None;
         for decoding_key in &self.decoding_keys {
-            res = Some(decode(token, decoding_key, &self.validation));
+            res = Some(decode(token, decoding_key, validation));
             if let Some(Ok(res)) = res {
                 return Ok(res);
             }
@@ -238,6 +260,22 @@ MCowBQYDK2VwAyEARYwaNBayR+eGI0iXB4s3QxE3Nl2g1iWbr6KtLWeVD/w=
 MC4CAQAwBQYDK2VwBCIEID/Drmc1AA6U/znNRWpF3zEGegOATQxfkdWxitcOMsIH
 -----END PRIVATE KEY-----
 "#;
+
+    #[test]
+    fn dsga_prewarm_audience_requires_signed_expiring_token() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let auth = SwappableJwtAuth::new(JwtAuth::from_key(TEST_PUB_KEY_ED25519.into()).unwrap());
+        let key = pem::parse(TEST_PRIV_KEY_ED25519).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let audience = "neon-pageserver-prewarm-v1";
+        let valid = encode_from_key_file(&serde_json::json!({"aud": audience, "exp": now + 300}), &key).unwrap();
+        let no_expiry = encode_from_key_file(&serde_json::json!({"aud": audience}), &key).unwrap();
+        assert!(auth.decode_for_audience::<serde_json::Value>(&valid, audience).is_ok());
+        assert!(auth.decode_for_audience::<serde_json::Value>(&valid, "other-service").is_err());
+        assert!(auth.decode_for_audience::<serde_json::Value>(&no_expiry, audience).is_err());
+        assert!(auth.decode::<serde_json::Value>(&valid).is_err());
+    }
 
     #[test]
     fn test_decode() {

@@ -1147,6 +1147,11 @@ impl LayerInner {
             .gate
             .enter()
             .map_err(|_| DownloadError::DownloadCancelled)?;
+        if let Some(access) = ctx.prewarm() {
+            access
+                .reserve_layer(self.desc.file_size)
+                .map_err(|_| DownloadError::DownloadCancelled)?;
+        }
         let download = ctx
             .begin_pagestream_download()
             .map_err(|_| DownloadError::DownloadCancelled)?;

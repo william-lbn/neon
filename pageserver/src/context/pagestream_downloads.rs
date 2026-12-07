@@ -43,9 +43,6 @@ impl PageStreamDownloads {
             let mut state = self.0.lock().unwrap();
             assert!(!state.sealed);
             state.sealed = true;
-            if state.started == 0 {
-                return;
-            }
             state.report = Some(Box::new(report));
             state.take_ready()
         };

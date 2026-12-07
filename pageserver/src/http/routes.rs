@@ -55,7 +55,7 @@ use tokio::time::Instant;
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 use tracing::*;
-use utils::auth::SwappableJwtAuth;
+use utils::auth::{Claims, Scope, SwappableJwtAuth};
 use utils::generation::Generation;
 use utils::id::{TenantId, TimelineId};
 use utils::lsn::Lsn;
@@ -174,6 +174,113 @@ fn check_permission(request: &Request<Body>, tenant_id: Option<TenantId>) -> Res
     check_permission_with(request, |claims| {
         crate::auth::check_permission(claims, tenant_id)
     })
+}
+
+fn require_prewarm_manager(request: &Request<Body>) -> Result<(), ApiError> {
+    match request.context::<Claims>() {
+        Some(claims) if claims.scope == Scope::PageServerApi => Ok(()),
+        _ => Err(ApiError::Forbidden(
+            "original prewarm management requires authenticated Pageserver service".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dsga_prewarm_manager_rejects_trust_and_tenant_scope() {
+    use hyper::service::Service;
+
+    async fn check(request: Request<Body>, scope: Option<Scope>) -> Result<Response<Body>, ApiError> {
+        if let Some(scope) = scope {
+            request.set_context(Claims::new(Some(TenantId::generate()), scope));
+        }
+        require_prewarm_manager(&request)?;
+        json_response(StatusCode::OK, ())
+    }
+
+    let router = endpoint::make_router()
+        .get("/trust", |r| check(r, None))
+        .get("/tenant", |r| check(r, Some(Scope::Tenant)))
+        .get("/service", |r| check(r, Some(Scope::PageServerApi)))
+        .build()
+        .unwrap();
+    let builder = http_utils::RequestServiceBuilder::new(router).unwrap();
+    let mut service = builder.build("127.0.0.1:80".parse().unwrap());
+    for (path, expected) in [
+        ("/trust", StatusCode::FORBIDDEN),
+        ("/tenant", StatusCode::FORBIDDEN),
+        ("/service", StatusCode::OK),
+    ] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        assert_eq!(service.call(request).await.unwrap().status(), expected);
+    }
+}
+
+impl From<crate::prewarm::Error> for ApiError {
+    fn from(err: crate::prewarm::Error) -> Self {
+        use crate::prewarm::Error;
+        match err {
+            Error::Invalid => ApiError::BadRequest(err.into()),
+            Error::Unknown => ApiError::NotFound(Box::new(err)),
+            Error::Full => ApiError::ResourceUnavailable("prewarm registrations are full".into()),
+            err => ApiError::Conflict(err.to_string()),
+        }
+    }
+}
+
+async fn prewarm_json<T: serde::de::DeserializeOwned>(
+    request: Request<Body>,
+    cancel: &CancellationToken,
+) -> Result<T, ApiError> {
+    use hyper::body::HttpBody;
+    require_prewarm_manager(&request)?;
+    let mut body = request.into_body();
+    let mut bytes = Vec::new();
+    while let Some(next) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+        next = body.data() => next,
+    } {
+        let next = next.context("reading original prewarm request").map_err(ApiError::BadRequest)?;
+        if next.len() > 8192 - bytes.len() {
+            return Err(ApiError::BadRequest(anyhow!("original prewarm request is too large")));
+        }
+        bytes.extend_from_slice(&next);
+    }
+    serde_json::from_slice(&bytes)
+        .context("invalid original prewarm request")
+        .map_err(ApiError::BadRequest)
+}
+
+async fn prewarm_origin(request: Request<Body>, _: CancellationToken) -> Result<Response<Body>, ApiError> {
+    require_prewarm_manager(&request)?;
+    json_response(StatusCode::OK, json!({
+        "provider_origin": crate::prewarm::REGISTRY.origin(),
+        "node_id": get_config(&request).id,
+    }))
+}
+
+async fn prewarm_register(request: Request<Body>, cancel: CancellationToken) -> Result<Response<Body>, ApiError> {
+    let grant = prewarm_json(request, &cancel).await?;
+    json_response(StatusCode::OK, crate::prewarm::REGISTRY.register(grant)?)
+}
+
+async fn prewarm_observe(request: Request<Body>, cancel: CancellationToken) -> Result<Response<Body>, ApiError> {
+    let locator = prewarm_json(request, &cancel).await?;
+    json_response(StatusCode::OK, crate::prewarm::REGISTRY.observe(&locator)?)
+}
+
+async fn prewarm_cancel(request: Request<Body>, cancel: CancellationToken) -> Result<Response<Body>, ApiError> {
+    let locator = prewarm_json(request, &cancel).await?;
+    json_response(StatusCode::OK, crate::prewarm::REGISTRY.cancel(&locator)?)
+}
+
+async fn prewarm_finish(
+    request: Request<Body>,
+    cancel: CancellationToken,
+) -> Result<Response<Body>, ApiError> {
+    let locator = prewarm_json(request, &cancel).await?;
+    json_response(StatusCode::OK, crate::prewarm::REGISTRY.finish(&locator)?)
 }
 
 impl From<PageReconstructError> for ApiError {
@@ -3993,6 +4100,7 @@ pub fn make_router(
     state: Arc<State>,
     launch_ts: &'static LaunchTimestamp,
     auth: Option<Arc<SwappableJwtAuth>>,
+    tls: bool,
 ) -> anyhow::Result<RouterBuilder<hyper::Body, ApiError>> {
     let spec = include_bytes!("openapi_spec.yml");
     let mut router = attach_openapi_ui(endpoint::make_router(), spec, "/swagger.yml", "/v1/doc");
@@ -4020,6 +4128,17 @@ pub fn make_router(
     let prometheus_metrics_handler_wrapper =
         move |req| prometheus_metrics_handler(req, force_metric_collection_on_scrape);
 
+    if tls && auth.is_some() && state.conf.enable_tls_page_service_api
+        && matches!(state.conf.pg_auth_type, postgres_backend::AuthType::NeonJWT)
+        && !state.conf.dev_mode
+    {
+        router = router
+            .get("/v1/dsga/prewarm/origin", |r| api_handler(r, prewarm_origin))
+            .post("/v1/dsga/prewarm/register", |r| api_handler(r, prewarm_register))
+            .post("/v1/dsga/prewarm/observe", |r| api_handler(r, prewarm_observe))
+            .post("/v1/dsga/prewarm/finish", |r| api_handler(r, prewarm_finish))
+            .post("/v1/dsga/prewarm/cancel", |r| api_handler(r, prewarm_cancel));
+    }
     Ok(router
         .data(state)
         .get("/metrics", move |r| request_span(r, prometheus_metrics_handler_wrapper))

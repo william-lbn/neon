@@ -119,6 +119,7 @@ pub struct RequestContext {
     read_path_debug: bool,
     scope: Scope,
     pagestream_downloads: Option<PageStreamDownloads>,
+    prewarm_access: Option<crate::prewarm::Access>,
     perf_span: Option<PerfSpan>,
     perf_span_dispatch: Option<Dispatch>,
 }
@@ -276,6 +277,7 @@ impl RequestContextBuilder {
                 read_path_debug: false,
                 scope: Scope::new_global(),
                 pagestream_downloads: None,
+                prewarm_access: None,
                 perf_span: None,
                 perf_span_dispatch: None,
             },
@@ -324,6 +326,11 @@ impl RequestContextBuilder {
 
     pub(crate) fn pagestream_downloads(mut self, downloads: PageStreamDownloads) -> Self {
         self.inner.pagestream_downloads = Some(downloads);
+        self
+    }
+
+    pub(crate) fn prewarm_access(mut self, access: crate::prewarm::Access) -> Self {
+        self.inner.prewarm_access = Some(access);
         self
     }
 
@@ -391,6 +398,7 @@ impl RequestContext {
             read_path_debug: self.read_path_debug,
             scope: self.scope.clone(),
             pagestream_downloads: self.pagestream_downloads.clone(),
+            prewarm_access: self.prewarm_access.clone(),
             perf_span: self.perf_span.clone(),
             perf_span_dispatch: self.perf_span_dispatch.clone(),
         }
@@ -419,6 +427,10 @@ impl RequestContext {
             .as_ref()
             .map(PageStreamDownloads::begin)
             .transpose()
+    }
+
+    pub(crate) fn prewarm(&self) -> Option<&crate::prewarm::Access> {
+        self.prewarm_access.as_ref()
     }
 
     /// Create a detached child context for a task that may outlive `self`.

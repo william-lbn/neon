@@ -724,7 +724,7 @@ fn start_pageserver(
             .context("Failed to initialize router state")?,
         );
 
-        let router = http::make_router(router_state, launch_ts, http_auth.clone())?
+        let router = http::make_router(router_state.clone(), launch_ts, http_auth.clone(), false)?
             .build()
             .map_err(|err| anyhow!(err))?;
 
@@ -745,6 +745,12 @@ fn start_pageserver(
 
         let https_task = match https_listener {
             Some(https_listener) => {
+                let router = http::make_router(router_state, launch_ts, http_auth.clone(), true)?
+                    .build()
+                    .map_err(|err| anyhow!(err))?;
+                let service = Arc::new(
+                    http_utils::RequestServiceBuilder::new(router).map_err(|err| anyhow!(err))?,
+                );
                 let tls_server_config = tls_server_config
                     .clone()
                     .expect("tls_server_config is set earlier if https is enabled");

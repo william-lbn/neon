@@ -412,7 +412,7 @@ async fn page_service_conn_main(
 /// Page service connection handler.
 struct PageServerHandler {
     auth: Option<Arc<SwappableJwtAuth>>,
-    claims: Option<Claims>,
+    claims: Option<ConnectionClaims>,
 
     /// The context created for the lifetime of the connection
     /// services by this PageServerHandler.
@@ -433,6 +433,11 @@ struct PageServerHandler {
     feature_resolver: FeatureResolver,
 
     gate_guard: GateGuard,
+}
+
+enum ConnectionClaims {
+    Regular(Claims),
+    Prewarm(Option<crate::prewarm::WorkerClaims>),
 }
 
 struct TimelineHandles {
@@ -983,6 +988,14 @@ impl PageServerHandler {
             _ = cancel.cancelled() => {
                 return Err(QueryError::Shutdown)
             }
+            _ = async {
+                match ctx.prewarm() {
+                    Some(access) => access.stopped().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                return Err(QueryError::Shutdown);
+            }
             msg = pgb.read_message() => { msg }
         };
 
@@ -990,6 +1003,13 @@ impl PageServerHandler {
 
         let copy_data_bytes = match msg? {
             Some(FeMessage::CopyData(bytes)) => bytes,
+            Some(FeMessage::CopyDone) => {
+                if let Some(access) = ctx.prewarm() {
+                    access.client_completed();
+                    return Ok(None);
+                }
+                return Err(QueryError::Other(anyhow::anyhow!("unexpected CopyDone during COPY")));
+            }
             Some(FeMessage::Terminate) => {
                 return Ok(None);
             }
@@ -1009,6 +1029,11 @@ impl PageServerHandler {
         // parse request
         let neon_fe_msg =
             PagestreamFeMessage::parse(&mut copy_data_bytes.reader(), protocol_version)?;
+        if ctx.prewarm().is_some() && !matches!(neon_fe_msg, PagestreamFeMessage::GetPage(_)) {
+            return Err(QueryError::Unauthorized(
+                "prewarm worker may only request original pages".into(),
+            ));
+        }
 
         let batched_msg = match neon_fe_msg {
             PagestreamFeMessage::Exists(req) => {
@@ -1159,6 +1184,13 @@ impl PageServerHandler {
                         }
                     }
                 };
+
+                if let Some(access) = ctx.prewarm() {
+                    access
+                        .admit(shard.tenant_shard_id, shard.generation)
+                        .await
+                        .map_err(|err| QueryError::Unauthorized(err.to_string().into()))?;
+                }
 
                 let ctx = if shard.is_get_page_request_sampled() {
                     RequestContextBuilder::from(ctx)
@@ -1799,6 +1831,7 @@ impl PageServerHandler {
         timeline_id: TimelineId,
         protocol_version: PagestreamProtocolVersion,
         ctx: RequestContext,
+        mut prewarm: Option<crate::prewarm::Stream>,
     ) -> Result<(), QueryError>
     where
         IO: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
@@ -1862,14 +1895,18 @@ impl PageServerHandler {
         );
 
         const DOWNLOAD_TRACE: &str = "pageserver::page_service::pagestream_downloads";
-        let downloads = tracing::enabled!(target: DOWNLOAD_TRACE, tracing::Level::DEBUG)
+        let diagnostic = tracing::enabled!(target: DOWNLOAD_TRACE, tracing::Level::DEBUG);
+        let downloads = (prewarm.is_some() || diagnostic)
             .then(|| (uuid::Uuid::new_v4(), PageStreamDownloads::default()));
-        let ctx = match &downloads {
-            Some((_, downloads)) => RequestContextBuilder::from(&ctx)
-                .pagestream_downloads(downloads.clone())
-                .attached_child(),
-            None => ctx,
-        };
+        let mut builder = RequestContextBuilder::from(&ctx);
+        if let Some((_, downloads)) = &downloads {
+            builder = builder.pagestream_downloads(downloads.clone());
+        }
+        if let Some(stream) = &mut prewarm {
+            stream.begin();
+            builder = builder.prewarm_access(stream.access());
+        }
+        let ctx = builder.attached_child();
         let request_span = info_span!("request");
         let ((pgb_reader, timeline_handles), result) = match self.pipelining_config.clone() {
             PageServicePipeliningConfig::Pipelined(pipelining_config) => {
@@ -1929,12 +1966,23 @@ impl PageServerHandler {
         if let (Ok(()), Some((stream_id, downloads))) = (&io_result, downloads) {
             let clean_copy_end = result.is_ok();
             downloads.seal(move |summary| {
-                debug!(target: DOWNLOAD_TRACE, %tenant_id, %timeline_id, %stream_id, clean_copy_end,
-                    layer_downloads_started = summary.started,
-                    layer_downloads_initialized = summary.initialized,
-                    layer_downloads_unconfirmed = summary.started - summary.initialized,
-                    "pagestream originated layer download tasks exited");
+                if diagnostic && summary.started != 0 {
+                    debug!(target: DOWNLOAD_TRACE, %tenant_id, %timeline_id, %stream_id, clean_copy_end,
+                        layer_downloads_started = summary.started,
+                        layer_downloads_initialized = summary.initialized,
+                        layer_downloads_unconfirmed = summary.started - summary.initialized,
+                        "pagestream originated layer download tasks exited");
+                }
+                if let Some(stream) = prewarm {
+                    stream.settle(summary, clean_copy_end);
+                }
             });
+        }
+        if result.is_ok() && io_result.is_ok()
+            && ctx.prewarm().is_some_and(crate::prewarm::Access::received_copy_done)
+        {
+            pgb.write_message_noflush(&BeMessage::CopyDone)?
+                .write_message_noflush(&BeMessage::CommandComplete(b"COPY 0"))?;
         }
         result.and(io_result)
     }
@@ -2835,10 +2883,11 @@ impl PageServerHandler {
         // auth is some, just checked above, when auth is some
         // then claims are always present because of checks during connection init
         // so this expect won't trigger
-        let claims = self
-            .claims
-            .as_ref()
-            .expect("claims presence already checked");
+        let Some(ConnectionClaims::Regular(claims)) = self.claims.as_ref() else {
+            return Err(QueryError::Unauthorized(
+                "prewarm authorization is restricted to an original pagestream".into(),
+            ));
+        };
         check_permission(claims, tenant_id).map_err(|e| QueryError::Unauthorized(e.0))
     }
 }
@@ -3126,17 +3175,25 @@ where
 {
     fn check_auth_jwt(
         &mut self,
-        _pgb: &mut PostgresBackend<IO>,
+        pgb: &mut PostgresBackend<IO>,
         jwt_response: &[u8],
     ) -> Result<(), QueryError> {
         // this unwrap is never triggered, because check_auth_jwt only called when auth_type is NeonJWT
         // which requires auth to be present
-        let data: TokenData<Claims> = self
-            .auth
-            .as_ref()
-            .unwrap()
-            .decode(str::from_utf8(jwt_response).context("jwt response is not UTF-8")?)
-            .map_err(|e| QueryError::Unauthorized(e.0))?;
+        let auth = self.auth.as_ref().unwrap();
+        let token = str::from_utf8(jwt_response).context("jwt response is not UTF-8")?;
+        let data: TokenData<Claims> = match auth.decode(token) {
+            Ok(regular) => regular,
+            // 当后端配置 TLS 时，启动协商在到达认证前已强制完成 TLS。
+            Err(_) if pgb.tls_config.is_some() => {
+                let worker: TokenData<crate::prewarm::WorkerClaims> = auth
+                    .decode_for_audience(token, crate::prewarm::AUDIENCE)
+                    .map_err(|err| QueryError::Unauthorized(err.0))?;
+                self.claims = Some(ConnectionClaims::Prewarm(Some(worker.claims)));
+                return Ok(());
+            }
+            Err(err) => return Err(QueryError::Unauthorized(err.0)),
+        };
 
         if matches!(data.claims.scope, Scope::Tenant) && data.claims.tenant_id.is_none() {
             return Err(QueryError::Unauthorized(
@@ -3149,7 +3206,7 @@ where
             data.claims.scope, data.claims.tenant_id,
         );
 
-        self.claims = Some(data.claims);
+        self.claims = Some(ConnectionClaims::Regular(data.claims));
         Ok(())
     }
 
@@ -3195,6 +3252,13 @@ where
         let ctx = self.connection_ctx.attached_child();
         debug!("process query {query_string}");
         let query = PageServiceCmd::parse(query_string)?;
+        if matches!(self.claims, Some(ConnectionClaims::Prewarm(_)))
+            && !matches!(&query, PageServiceCmd::PageStream(PageStreamCmd { protocol_version: PagestreamProtocolVersion::V3, .. }))
+        {
+            return Err(QueryError::Unauthorized(
+                "prewarm authorization requires an original v3 pagestream".into(),
+            ));
+        }
         match query {
             PageServiceCmd::PageStream(PageStreamCmd {
                 tenant_id,
@@ -3205,14 +3269,27 @@ where
                     .record("tenant_id", field::display(tenant_id))
                     .record("timeline_id", field::display(timeline_id));
 
-                self.check_permission(Some(tenant_id))?;
+                let prewarm = match &mut self.claims {
+                    Some(ConnectionClaims::Prewarm(claims)) => {
+                        let claims = claims.take().ok_or_else(|| QueryError::Unauthorized(
+                            "prewarm authorization has already opened a pagestream".into(),
+                        ))?;
+                        Some(crate::prewarm::REGISTRY
+                            .claim(&claims, tenant_id, timeline_id)
+                            .map_err(|err| QueryError::Unauthorized(err.to_string().into()))?)
+                    }
+                    _ => {
+                        self.check_permission(Some(tenant_id))?;
+                        None
+                    }
+                };
                 let command_kind = match protocol_version {
                     PagestreamProtocolVersion::V2 => ComputeCommandKind::PageStreamV2,
                     PagestreamProtocolVersion::V3 => ComputeCommandKind::PageStreamV3,
                 };
                 COMPUTE_COMMANDS_COUNTERS.for_command(command_kind).inc();
 
-                self.handle_pagerequests(pgb, tenant_id, timeline_id, protocol_version, ctx)
+                self.handle_pagerequests(pgb, tenant_id, timeline_id, protocol_version, ctx, prewarm)
                     .await?;
             }
             PageServiceCmd::BaseBackup(BaseBackupCmd {

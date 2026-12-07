@@ -844,8 +844,9 @@ async fn evict_and_wait_does_not_wait_for_download() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn original_stream_accounts_for_download_after_requester_disconnect() {
+async fn dsga_prewarm_original_stream_accounts_for_download_after_requester_disconnect() {
     use crate::context::pagestream_downloads::PageStreamDownloads;
+    use crate::prewarm::{AUDIENCE, Binding, Grant, Locator, Registry, WorkerClaims};
 
     let h = TenantHarness::create("original_stream_download")
         .await
@@ -870,12 +871,46 @@ async fn original_stream_accounts_for_download_after_requester_disconnect() {
         .clone();
 
     layer.evict_and_wait(FOREVER).await.unwrap();
+    let registry = Registry::new();
+    let expires_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 300;
+    let binding = Binding {
+        task_id: uuid::Uuid::new_v4(),
+        operation_digest: "12".repeat(32),
+        compute_origin: uuid::Uuid::new_v4(),
+        tenant_shard: timeline.tenant_shard_id,
+        timeline_id: timeline.timeline_id,
+        generation: timeline.generation.into().unwrap(),
+        grant_sequence: 1,
+    };
+    let locator = Locator { binding: binding.clone(), provider_origin: registry.origin() };
+    registry.register(Grant {
+        binding: binding.clone(),
+        provider_origin: registry.origin(),
+        workers: 2,
+        max_requests: 10,
+        max_requests_per_second: 10,
+        max_layer_bytes: layer.0.desc.file_size,
+        expires_at,
+    }).unwrap();
+    let mut worker = registry.claim(
+        &WorkerClaims {
+            binding: binding.clone(),
+            provider_origin: registry.origin(),
+            worker: 0,
+            exp: expires_at,
+            aud: AUDIENCE.into(),
+        },
+        binding.tenant_shard.tenant_id,
+        binding.timeline_id,
+    ).unwrap();
+    worker.begin();
     let downloads = PageStreamDownloads::default();
     let following_downloads = PageStreamDownloads::default();
     let ctx = ctx.with_scope_timeline(&timeline);
     let original_ctx = RequestContextBuilder::from(&ctx)
         .download_behavior(DownloadBehavior::Download)
         .pagestream_downloads(downloads.clone())
+        .prewarm_access(worker.access())
         .attached_child();
     let following_ctx = RequestContextBuilder::from(&ctx)
         .download_behavior(DownloadBehavior::Download)
@@ -893,13 +928,16 @@ async fn original_stream_accounts_for_download_after_requester_disconnect() {
                 .get_or_maybe_download(true, &original_ctx)
                 .instrument(download_span.clone())
         );
-        tokio::time::timeout(ADVANCE, &mut download)
-            .await
-            .expect_err("download must remain parked");
-        download_arrived.wait().await;
+        tokio::select! {
+            _ = &mut download => panic!("download must remain parked"),
+            _ = download_arrived.wait() => {}
+        }
     }
     let (reported, mut report) = tokio::sync::oneshot::channel();
-    downloads.seal(move |result| assert!(reported.send(result).is_ok()));
+    downloads.seal(move |result| {
+        worker.settle(result, false);
+        assert!(reported.send(result).is_ok());
+    });
     assert!(matches!(
         report.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -912,7 +950,7 @@ async fn original_stream_accounts_for_download_after_requester_disconnect() {
             .get_or_maybe_download(true, &following_ctx)
             .instrument(download_span)
     );
-    tokio::time::timeout(ADVANCE, &mut following)
+    tokio::time::timeout(Duration::from_millis(10), &mut following)
         .await
         .expect_err("concurrent requester must wait for the original download");
 
@@ -921,13 +959,17 @@ async fn original_stream_accounts_for_download_after_requester_disconnect() {
     assert_eq!((result.started, result.initialized), (1, 1));
     following.await.unwrap();
     assert!(layer.is_likely_resident());
+    let receipt = serde_json::to_value(registry.observe(&locator).unwrap()).unwrap();
+    assert_eq!(receipt["workers_open"], 0);
+    assert_eq!(receipt["layer_bytes_reserved"], layer.0.desc.file_size);
+    assert_eq!(receipt["layer_downloads_started"], 1);
+    assert_eq!(receipt["layer_downloads_initialized"], 1);
+    assert_eq!(receipt["phase"], "open");
 
     let (reported, mut following_report) = tokio::sync::oneshot::channel();
     following_downloads.seal(move |result| assert!(reported.send(result).is_ok()));
-    assert!(matches!(
-        following_report.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-    ));
+    let result = following_report.try_recv().unwrap();
+    assert_eq!((result.started, result.initialized), (0, 0));
 }
 
 /// Asserts that there is no miscalculation when Layer is dropped while it is being kept resident,
