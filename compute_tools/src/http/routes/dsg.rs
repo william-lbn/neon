@@ -3,6 +3,8 @@
 
 #[path = "dsg_service_login.rs"]
 mod service_login;
+#[path = "dsg_prewarm.rs"]
+mod prewarm;
 
 use std::sync::Arc;
 
@@ -41,6 +43,9 @@ pub(in crate::http) fn router(compute_id: String, jwks: JwkSet) -> Router<Arc<Co
         )
         .route("/dsg/v1/memory", get(memory))
         .route("/dsg/v1/cache/lfc", get(lfc_allocation_state))
+        .route("/dsg/v1/cache/prewarm", get(prewarm::origin).post(prewarm::start))
+        .route("/dsg/v1/cache/prewarm/status", post(prewarm::status))
+        .route("/dsg/v1/cache/prewarm/cancel", post(prewarm::cancel))
         .route("/dsg/v1/cache/lfc/allocate", post(lfc_allocate))
         .route("/dsg/v1/cache/lfc/status", post(lfc_allocation_status))
         .route(

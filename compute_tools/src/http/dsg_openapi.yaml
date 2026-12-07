@@ -141,6 +141,42 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/MemoryResponse"}
         default: {$ref: "#/components/responses/Failure"}
+  /dsg/v1/cache/prewarm:
+    get:
+      operationId: getDsgPrewarmOrigin
+      summary: 当前受管 Compute 进程和 PostgreSQL boot 的预热身份
+      security: [{DsgJWT: []}]
+      responses:
+        "200": {description: 当前签名 Owner 的原进程标识和 PostgreSQL boot，no-store}
+        default: {description: 身份、Owner 或原生观察不可用}
+    post:
+      operationId: startDsgPrewarm
+      summary: 按原 Operation 登记本 endpoint 的可取消预热
+      description: 进程标识须来自原读回。新任务在同一 Owner 下使用递增 revision，重放使用完全相同的标识。原 PG 预算仍决定是否执行。
+      security: [{DsgJWT: []}]
+      requestBody: {$ref: "#/components/requestBodies/PrewarmIntent"}
+      responses:
+        "202": {description: 原本地任务已登记或原键重放，未授予预算释放或 Writer 权限}
+        "409": {description: 原任务未知、已替换或无法登记}
+        "429": {description: 已有预热、缓存操作或无退出证明的任务占用原执行槽}
+  /dsg/v1/cache/prewarm/status:
+    post:
+      operationId: getDsgPrewarmStatus
+      summary: 同一进程、boot 与原键的本地预热状态
+      security: [{DsgJWT: []}]
+      requestBody: {$ref: "#/components/requestBodies/PrewarmIntent"}
+      responses:
+        "200": {description: admitted、running、stop_requested 或 local_exited，无跨组件释放权}
+        "409": {description: 原本地执行结果尚未证实}
+  /dsg/v1/cache/prewarm/cancel:
+    post:
+      operationId: cancelDsgPrewarm
+      summary: 只取消与完整原键匹配的本地预热
+      security: [{DsgJWT: []}]
+      requestBody: {$ref: "#/components/requestBodies/PrewarmIntent"}
+      responses:
+        "200": {description: 原任务已请求停止或原本地退出已确认}
+        "409": {description: 原本地执行结果未知，不能结算}
   /dsg/v1/cache/observation:
     get:
       operationId: getDsgCacheObservation
@@ -338,6 +374,19 @@ paths:
               schema: {$ref: "#/components/schemas/AdmissionContinuationResponse"}
         default: {$ref: "#/components/responses/Failure"}
 components:
+  requestBodies:
+    PrewarmIntent:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [protocol_version, origin, key]
+            properties:
+              protocol_version: {type: integer, enum: [1]}
+              origin: {type: string, format: uuid}
+              key: {$ref: "#/components/schemas/Key"}
   securitySchemes:
     DsgJWT:
       type: http

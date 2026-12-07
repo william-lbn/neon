@@ -222,6 +222,8 @@ pub struct ComputeState {
     pub lfc_prewarm_state: LfcPrewarmState,
     pub lfc_prewarm_token: CancellationToken,
     pub(crate) lfc_prewarm_exit: crate::compute_prewarm::OriginalPrewarmExit,
+    pub(crate) lfc_prewarm_origin: uuid::Uuid,
+    pub(crate) lfc_managed_prewarm: crate::compute_prewarm::ManagedPrewarm<compute_api::dsg_control::DsgOperationKey>,
     pub lfc_offload_state: LfcOffloadState,
     pub(crate) lfc_offload_token: CancellationToken,
 
@@ -250,6 +252,8 @@ impl ComputeState {
             promote_state: None,
             lfc_prewarm_token: CancellationToken::new(),
             lfc_prewarm_exit: crate::compute_prewarm::OriginalPrewarmExit::default(),
+            lfc_prewarm_origin: uuid::Uuid::new_v4(),
+            lfc_managed_prewarm: crate::compute_prewarm::ManagedPrewarm::default(),
             lfc_offload_token: CancellationToken::new(),
         }
     }

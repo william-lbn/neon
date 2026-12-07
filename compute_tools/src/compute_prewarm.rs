@@ -1,6 +1,7 @@
 use crate::compute::ComputeNode;
 use anyhow::{Context, Result, bail};
 use async_compression::tokio::bufread::ZstdEncoder;
+use compute_api::dsg_control::DsgOperationKey;
 use compute_api::responses::LfcOffloadState;
 use compute_api::responses::LfcPrewarmState;
 use http::StatusCode;
@@ -11,10 +12,20 @@ use tokio::task::JoinHandle;
 use tokio::{io::AsyncReadExt, select, spawn};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 mod budget;
+mod managed;
 mod metadata;
 mod task;
+
+pub(crate) use managed::{ManagedPrewarm, State as ManagedPrewarmState};
+
+pub(crate) enum ManagedPrewarmStart {
+    Accepted(ManagedPrewarmState),
+    Stale,
+    Busy,
+}
 
 #[cfg(test)]
 mod lifecycle_tests;
@@ -400,12 +411,88 @@ impl ComputeNode {
             let connection_config = self.get_tokio_conn_conf(Some("compute_ctl:lfc_prewarm"));
             (source, token, connection_config)
         };
+        self.spawn_original_prewarm(source, token, connection_config, None);
+        Ok(true)
+    }
+
+    pub(crate) fn managed_prewarm_origin(&self) -> Uuid {
+        self.state.lock().unwrap().lfc_prewarm_origin
+    }
+
+    pub(crate) fn start_managed_prewarm(
+        self: &Arc<Self>,
+        origin: Uuid,
+        key: DsgOperationKey,
+    ) -> Result<ManagedPrewarmStart> {
+        self.schedule_original_prewarm_observation();
+        let (source, token, connection_config) = {
+            let mut state = self.state.lock().unwrap();
+            if state.lfc_prewarm_origin != origin {
+                return Ok(ManagedPrewarmStart::Stale);
+            }
+            let revision = managed::Revision(key.issuer_epoch.get(), key.revision.get());
+            match state.lfc_managed_prewarm.admit(revision, &key) {
+                managed::Admission::Replay(result) => return Ok(ManagedPrewarmStart::Accepted(result)),
+                managed::Admission::Stale => return Ok(ManagedPrewarmStart::Stale),
+                managed::Admission::Busy => return Ok(ManagedPrewarmStart::Busy),
+                managed::Admission::New => {}
+            }
+            // The initial operation may consume only this endpoint's own metadata.
+            let Some((source, token)) = begin_original_prewarm(&mut state, None)? else {
+                return Ok(ManagedPrewarmStart::Busy);
+            };
+            let connection = self.get_tokio_conn_conf(Some("compute_ctl:lfc_prewarm"));
+            state.lfc_managed_prewarm.begin(revision, key.clone());
+            (source, token, connection)
+        };
+        self.spawn_original_prewarm(source, token, connection_config, Some(key));
+        Ok(ManagedPrewarmStart::Accepted(ManagedPrewarmState::Admitted))
+    }
+
+    pub(crate) fn observe_managed_prewarm(
+        self: &Arc<Self>,
+        origin: Uuid,
+        key: &DsgOperationKey,
+        cancel: bool,
+    ) -> ManagedPrewarmState {
+        let result = {
+            let mut state = self.state.lock().unwrap();
+            if state.lfc_prewarm_origin != origin || !state.lfc_managed_prewarm.tracks(key) {
+                return ManagedPrewarmState::Unknown;
+            }
+            if cancel && state.lfc_managed_prewarm.request_stop(key) {
+                state.lfc_prewarm_token.cancel();
+            }
+            state.lfc_managed_prewarm.state(key)
+        };
+        self.schedule_original_prewarm_observation();
+        result
+    }
+
+    fn spawn_original_prewarm(
+        self: &Arc<Self>,
+        source: EndpointStoragePair,
+        token: CancellationToken,
+        connection_config: tokio_postgres::Config,
+        managed: Option<DsgOperationKey>,
+    ) {
         crate::metrics::LFC_PREWARMS.inc();
 
         let this = self.clone();
         spawn(async move {
+            // Suspension cannot overtake admitted managed I/O. An explicit keyed cancel
+            // can still run without this lock while suspension is waiting for local exit.
+            let _lifecycle = if managed.is_some() {
+                let lifecycle = this.dsg_suspension.read().await;
+                if *lifecycle {
+                    token.cancel();
+                }
+                Some(lifecycle)
+            } else {
+                None
+            };
             let mut exit = OriginalPrewarmExit::default();
-            let prewarm_state = match Self::prewarm_impl(source, token, connection_config, &mut exit).await
+            let prewarm_state = match this.prewarm_impl(source, token, connection_config, &mut exit, managed.as_ref()).await
             {
                 Ok(state) => state,
                 Err(err) => {
@@ -418,12 +505,14 @@ impl ComputeNode {
 
             {
                 let mut state = this.state.lock().unwrap();
+                if let Some(key) = &managed {
+                    state.lfc_managed_prewarm.worker_finished(key, !exit.is_unconfirmed());
+                }
                 state.lfc_prewarm_exit = exit;
                 finish_original_prewarm(&mut state, prewarm_state);
             }
             this.schedule_original_prewarm_observation();
         });
-        Ok(true)
     }
 
     pub(crate) fn schedule_original_prewarm_observation(self: &Arc<Self>) {
@@ -432,8 +521,10 @@ impl ComputeNode {
         let this = self.clone();
         spawn(async move {
             let quiescent = observe_original_prewarm_exit(&witness).await.is_ok();
-            let reconciled = this.state.lock().unwrap().lfc_prewarm_exit.finish_observation(&witness, quiescent);
+            let mut state = this.state.lock().unwrap();
+            let reconciled = state.lfc_prewarm_exit.finish_observation(&witness, quiescent);
             if reconciled {
+                state.lfc_managed_prewarm.confirm_observed_exit();
                 info!("confirmed exit of the original LFC prewarm task");
             }
         });
@@ -441,10 +532,12 @@ impl ComputeNode {
 
     /// Request LFC state from endpoint storage and load corresponding pages into Postgres.
     async fn prewarm_impl(
+        &self,
         source: EndpointStoragePair,
         token: CancellationToken,
         connection_config: tokio_postgres::Config,
         exit: &mut OriginalPrewarmExit,
+        managed: Option<&DsgOperationKey>,
     ) -> Result<LfcPrewarmState> {
         #[cfg(feature = "testing")]
         fail::fail_point!("compute-prewarm", |_| bail!("compute-prewarm failpoint"));
@@ -463,7 +556,15 @@ impl ComputeNode {
                 read = tokio::time::timeout(LFC_CONTROL_TIMEOUT, budget::read(&client, source.managed.as_ref(), false)) => read??,
             };
             if matches!(policy, budget::Policy::Disabled) { return Ok(LfcPrewarmState::Skipped) }
-            let operation = Self::prewarm_with_client(&client, source, token.clone(), connection_config, exit, policy);
+            if let Some(key) = managed {
+                let expected = key.instance.pg_boot_id.get();
+                anyhow::ensure!(
+                    matches!(policy, budget::Policy::Managed { pg_boot_id, .. } if pg_boot_id == expected),
+                    "managed prewarm does not match the original PostgreSQL boot"
+                );
+                self.state.lock().unwrap().lfc_managed_prewarm.worker_started(key);
+            }
+            let operation = Self::prewarm_with_client(&client, source, token.clone(), connection_config, exit, policy, managed);
             budget::run(policy, &token, operation).await
         }.await;
         finish_lfc_query(client, driver, outcome).await
@@ -476,6 +577,7 @@ impl ComputeNode {
         connection_config: tokio_postgres::Config,
         exit: &mut OriginalPrewarmExit,
         policy: budget::Policy,
+        managed: Option<&DsgOperationKey>,
     ) -> Result<LfcPrewarmState> {
         let EndpointStoragePair {
             url,
@@ -599,6 +701,19 @@ impl ComputeNode {
         };
         if token.is_cancelled() {
             return Ok(LfcPrewarmState::Cancelled);
+        }
+
+        if let Some(key) = managed {
+            let snapshot = select! {
+                biased;
+                _ = token.cancelled() => return Ok(LfcPrewarmState::Cancelled),
+                read = tokio::time::timeout(LFC_CONTROL_TIMEOUT, client.query_one(
+                    "SELECT neon.neon_dsg_memory_status()::text", &[],
+                )) => read??,
+            };
+            let fact: compute_api::dsg_state::DsgMemoryResponse = serde_json::from_str(snapshot.try_get(0)?)?;
+            fact.validate_for(&key.instance)?;
+            anyhow::ensure!(fact.observed.issuer_floor_epoch == key.issuer_epoch, "original prewarm owner changed");
         }
 
         // A lost reply is observable on current extensions. Retain the
@@ -875,7 +990,9 @@ impl ComputeNode {
 
     pub fn cancel_prewarm(self: &Arc<Self>) {
         let state = self.state.lock().unwrap();
-        if matches!(state.lfc_prewarm_state, LfcPrewarmState::Prewarming) {
+        if !state.lfc_managed_prewarm.owns_active_worker()
+            && matches!(state.lfc_prewarm_state, LfcPrewarmState::Prewarming)
+        {
             state.lfc_prewarm_token.cancel();
         }
     }

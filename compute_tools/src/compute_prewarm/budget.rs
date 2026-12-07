@@ -15,7 +15,11 @@ pub(super) struct Identity {
 pub(super) enum Policy {
     Legacy,
     Disabled,
-    Managed { limit: Limit, lifetime: Duration },
+    Managed {
+        limit: Limit,
+        lifetime: Duration,
+        pg_boot_id: u64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -128,10 +132,11 @@ fn qualified(raw: &str, expected: &Identity, exporting: bool) -> Result<Policy> 
     }
     ensure!(obs.supported, "unsupported native prewarm contract");
     let who = obs.instance.context("missing prewarm instance")?;
+    let pg_boot_id = decimal(&who.pg_boot_id)?;
     ensure!(
         who.vm_uid == expected.vm_uid
             && who.compute_instance_id == expected.compute_id
-            && decimal(&who.pg_boot_id)? > 0,
+            && pg_boot_id > 0,
         "prewarm budget belongs to another instance"
     );
     let src = obs.source.context("missing original prewarm source")?;
@@ -194,6 +199,7 @@ fn qualified(raw: &str, expected: &Identity, exporting: bool) -> Result<Policy> 
         Some(limit) => Policy::Managed {
             limit,
             lifetime: Duration::from_millis(e.task_lifetime_ms_max.into()),
+            pg_boot_id,
         },
         None => Policy::Disabled,
     })
