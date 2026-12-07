@@ -871,9 +871,15 @@ async fn original_stream_accounts_for_download_after_requester_disconnect() {
 
     layer.evict_and_wait(FOREVER).await.unwrap();
     let downloads = PageStreamDownloads::default();
-    let ctx = RequestContextBuilder::from(&ctx.with_scope_timeline(&timeline))
+    let following_downloads = PageStreamDownloads::default();
+    let ctx = ctx.with_scope_timeline(&timeline);
+    let original_ctx = RequestContextBuilder::from(&ctx)
         .download_behavior(DownloadBehavior::Download)
         .pagestream_downloads(downloads.clone())
+        .attached_child();
+    let following_ctx = RequestContextBuilder::from(&ctx)
+        .download_behavior(DownloadBehavior::Download)
+        .pagestream_downloads(following_downloads.clone())
         .attached_child();
     let (download_can_continue, barrier) = completion::channel();
     let (arrival, download_arrived) = completion::channel();
@@ -884,8 +890,8 @@ async fn original_stream_accounts_for_download_after_requester_disconnect() {
         let mut download = std::pin::pin!(
             layer
                 .0
-                .get_or_maybe_download(true, &ctx)
-                .instrument(download_span)
+                .get_or_maybe_download(true, &original_ctx)
+                .instrument(download_span.clone())
         );
         tokio::time::timeout(ADVANCE, &mut download)
             .await
@@ -900,10 +906,28 @@ async fn original_stream_accounts_for_download_after_requester_disconnect() {
     ));
     assert!(!layer.is_likely_resident());
 
+    let mut following = std::pin::pin!(
+        layer
+            .0
+            .get_or_maybe_download(true, &following_ctx)
+            .instrument(download_span)
+    );
+    tokio::time::timeout(ADVANCE, &mut following)
+        .await
+        .expect_err("concurrent requester must wait for the original download");
+
     drop(download_can_continue);
     let result = report.await.unwrap();
     assert_eq!((result.started, result.initialized), (1, 1));
+    following.await.unwrap();
     assert!(layer.is_likely_resident());
+
+    let (reported, mut following_report) = tokio::sync::oneshot::channel();
+    following_downloads.seal(move |result| assert!(reported.send(result).is_ok()));
+    assert!(matches!(
+        following_report.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
 }
 
 /// Asserts that there is no miscalculation when Layer is dropped while it is being kept resident,
