@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     compute::ComputeNode,
-    compute_prewarm::{ManagedPrewarmStart, ManagedPrewarmState},
+    compute_prewarm::{ManagedPrewarmStart, ManagedPrewarmState, ProviderCredentials},
     http::{JsonResponse, extract::Json},
 };
 
@@ -25,6 +25,14 @@ pub(super) struct Intent {
     protocol_version: u32,
     origin: Uuid,
     key: DsgOperationKey,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ScopedStart {
+    intent: Intent,
+    operation_digest: String,
+    worker_credentials: Vec<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -205,18 +213,42 @@ pub(super) async fn start(
     Extension(claims): Extension<DsgHttpClaims>,
     Json(intent): Json<Intent>,
 ) -> Response {
+    start_original(&compute, &claims, intent, None).await
+}
+
+pub(super) async fn start_scoped(
+    State(compute): State<Arc<ComputeNode>>,
+    Extension(claims): Extension<DsgHttpClaims>,
+    Json(request): Json<ScopedStart>,
+) -> Response {
+    let ScopedStart { intent, operation_digest, worker_credentials } = request;
     if let Err(code) = authorize(&intent, &claims, true) {
+        return JsonResponse::error(code, "invalid original prewarm intent");
+    }
+    let Ok(provider) = ProviderCredentials::new(operation_digest, worker_credentials) else {
+        return JsonResponse::error(StatusCode::BAD_REQUEST, "invalid original prewarm Worker credentials");
+    };
+    start_original(&compute, &claims, intent, Some(provider)).await
+}
+
+async fn start_original(
+    compute: &Arc<ComputeNode>,
+    claims: &DsgHttpClaims,
+    intent: Intent,
+    provider: Option<ProviderCredentials>,
+) -> Response {
+    if let Err(code) = authorize(&intent, claims, true) {
         return JsonResponse::error(code, "invalid original prewarm intent");
     }
     if compute.managed_prewarm_origin() != intent.origin {
         return receipt(StatusCode::CONFLICT, intent, "unknown");
     }
-    match current_owner(&compute, &claims).await {
-        Ok(owner) if owner.instance == intent.key.instance => {}
+    match current_owner(compute, claims).await {
+        Ok(owner) if owner.instance == intent.key.instance && (provider.is_none() || owner.admission_open) => {}
         Ok(_) => return receipt(StatusCode::CONFLICT, intent, "unknown"),
         Err(error) => return error,
     }
-    match compute.start_managed_prewarm(intent.origin, intent.key.clone()) {
+    match compute.start_managed_prewarm(intent.origin, intent.key.clone(), provider) {
         Ok(ManagedPrewarmStart::Accepted(state)) => {
             receipt(StatusCode::ACCEPTED, intent, local_state(state))
         }

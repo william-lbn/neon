@@ -12,6 +12,7 @@
 #define PAGESTORE_CLIENT_h
 
 #include "neon_pgversioncompat.h"
+#include "lfc_prewarm_provider.h"
 
 #include "access/slru.h"
 #include "access/xlogdefs.h"
@@ -234,6 +235,8 @@ typedef struct
 
 extern void prefetch_on_ps_disconnect(void);
 extern void prefetch_check_original_prewarm_connection(void);
+extern void pageserver_bind_prewarm(const LfcProviderBundle *bundle, unsigned worker);
+extern bool pageserver_finish_prewarm(uint64 deadline_us);
 
 extern page_server_api *page_server;
 

@@ -181,6 +181,8 @@ static uint32 local_request_counter;
 #define GENERATE_REQUEST_ID() (((NeonRequestId)MyProcPid << 32) | ++local_request_counter)
 
 static PageServer page_servers[MAX_SHARDS];
+static LfcProviderBundle prewarm_provider;
+static unsigned prewarm_provider_worker;
 
 static bool pageserver_flush(shardno_t shard_no);
 static void pageserver_disconnect(shardno_t shard_no);
@@ -439,6 +441,8 @@ pageserver_connect(shardno_t shard_no, int elevel)
 {
 	PageServer *shard = &page_servers[shard_no];
 	char		connstr[MAX_PAGESERVER_CONNSTRING_SIZE];
+	bool		scoped = prewarm_provider.bytes != NULL;
+	shardno_t	configured_shards = 0;
 
 	/*
 	 * Get the connection string for this shard. If the shard map has been
@@ -447,14 +451,17 @@ pageserver_connect(shardno_t shard_no, int elevel)
 	 * Note that connstr is used both during connection start, and when we
 	 * log the successful connection.
 	 */
-	load_shard_map(shard_no, connstr, NULL, NULL);
+	load_shard_map(shard_no, connstr, &configured_shards, NULL);
+	if (scoped && (configured_shards != prewarm_provider.shards || neon_protocol_version != 3))
+		elog(ERROR, "original prewarm page transport changed");
 
 	switch (shard->state)
 	{
 	case PS_Disconnected:
 	{
-		const char *keywords[5];
-		const char *values[5];
+		const char *keywords[7];
+		const char *values[7];
+		char scoped_password[LFC_PROVIDER_TOKEN_MAX + 1];
 		char pid_str[16] = { 0 };
 		char endpoint_str[36] = { 0 };
 		int			n_pgsql_params;
@@ -529,7 +536,22 @@ pageserver_connect(shardno_t shard_no, int elevel)
 		values[n_pgsql_params] = connstr;
 		n_pgsql_params++;
 
-		if (neon_auth_token)
+		if (scoped)
+		{
+			const uint8_t *token;
+			size_t length;
+			if (!lfc_provider_worker_token(&prewarm_provider, prewarm_provider_worker, shard_no, &token, &length))
+				elog(ERROR, "original prewarm shard credential unavailable");
+			memcpy(scoped_password, token, length);
+			scoped_password[length] = '\0';
+			keywords[n_pgsql_params] = "password";
+			values[n_pgsql_params++] = scoped_password;
+			keywords[n_pgsql_params] = "sslmode";
+			values[n_pgsql_params++] = "verify-full";
+			keywords[n_pgsql_params] = "gssencmode";
+			values[n_pgsql_params++] = "disable";
+		}
+		else if (neon_auth_token)
 		{
 			keywords[n_pgsql_params] = "password";
 			values[n_pgsql_params] = neon_auth_token;
@@ -565,6 +587,8 @@ pageserver_connect(shardno_t shard_no, int elevel)
 		values[n_pgsql_params] = NULL;
 
 		shard->conn = PQconnectStartParams(keywords, values, 1);
+		if (scoped)
+			explicit_bzero(scoped_password, sizeof(scoped_password));
 		if (PQstatus(shard->conn) == CONNECTION_BAD)
 		{
 			char	   *msg = pchomp(PQerrorMessage(shard->conn));
@@ -767,6 +791,17 @@ pageserver_connect(shardno_t shard_no, int elevel)
 			}
 		}
 
+		if (scoped)
+		{
+			PGresult *result = PQgetResult(shard->conn);
+			bool accepted = result != NULL && PQresultStatus(result) == PGRES_COPY_BOTH;
+			PQclear(result);
+			if (!accepted)
+			{
+				CLEANUP_AND_DISCONNECT(shard);
+				elog(ERROR, "original prewarm provider rejected the v3 pagestream");
+			}
+		}
 		shard->state = PS_Connected;
 		shard->nrequests_sent = 0;
 		shard->nresponses_received = 0;
@@ -783,13 +818,98 @@ pageserver_connect(shardno_t shard_no, int elevel)
 		shard->delay_us = MIN_RECONNECT_INTERVAL_USEC;
 
 		neon_shard_log(shard_no, DEBUG5, "Connection state: Connected");
-		neon_shard_log(shard_no, LOG, "libpagestore: connected to '%s' with protocol version %d", connstr, neon_protocol_version);
+		if (scoped)
+			neon_shard_log(shard_no, DEBUG1, "original prewarm page stream connected");
+		else
+			neon_shard_log(shard_no, LOG, "libpagestore: connected to '%s' with protocol version %d", connstr, neon_protocol_version);
 		return true;
 	default:
 		neon_shard_log(shard_no, ERROR, "libpagestore: invalid connection state %d", shard->state);
 	}
 
 	pg_unreachable();
+}
+
+void
+pageserver_bind_prewarm(const LfcProviderBundle *bundle, unsigned worker)
+{
+	if (!AmPrewarmWorker || prewarm_provider.bytes != NULL || worker >= bundle->workers)
+		elog(ERROR, "original prewarm worker cannot bind provider credentials");
+	for (unsigned shard = 0; shard < MAX_SHARDS; shard++)
+		if (page_servers[shard].conn != NULL)
+			elog(ERROR, "original prewarm worker already opened a page connection");
+	prewarm_provider = *bundle;
+	prewarm_provider_worker = worker;
+}
+
+static bool
+prewarm_wait_socket(PGconn *conn, int events, uint64 deadline_us)
+{
+	instr_time now;
+	uint64 remaining;
+	int event;
+	int socket = PQsocket(conn);
+	INSTR_TIME_SET_CURRENT(now);
+	remaining = INSTR_TIME_GET_MICROSEC(now);
+	if (socket < 0 || remaining >= deadline_us)
+		return false;
+	remaining = deadline_us - remaining;
+	event = WaitLatchOrSocket(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH | events,
+							  socket, (long) Min((remaining / 1000) + 1, 1000), PG_WAIT_EXTENSION);
+	if (event & WL_LATCH_SET)
+		ResetLatch(MyLatch);
+	CHECK_FOR_INTERRUPTS();
+	return true;
+}
+
+/* Scoped streams close only after the original request set has drained. The
+ * Pageserver acknowledgement remains independent of this local observation. */
+bool
+pageserver_finish_prewarm(uint64 deadline_us)
+{
+	bool confirmed = true;
+	if (prewarm_provider.bytes == NULL)
+		elog(ERROR, "scoped page stream completion requires the original worker");
+	for (unsigned shard = 0; shard < prewarm_provider.shards; shard++)
+	{
+		PageServer *ps = &page_servers[shard];
+		PGconn *conn = ps->conn;
+		char *data = NULL;
+		int result = -2;
+		int flushed = -1;
+		bool accepted = false;
+		if (conn == NULL)
+			continue;
+		if (ps->state == PS_Connected && ps->nrequests_sent == ps->nresponses_received &&
+			PQsetnonblocking(conn, 1) == 0 && PQputCopyEnd(conn, NULL) == 1)
+		{
+			while ((flushed = PQflush(conn)) == 1 &&
+				   prewarm_wait_socket(conn, WL_SOCKET_WRITEABLE, deadline_us))
+				;
+			if (flushed == 0)
+				while (PQconsumeInput(conn) && (result = PQgetCopyData(conn, &data, 1)) == 0 &&
+					   prewarm_wait_socket(conn, WL_SOCKET_READABLE, deadline_us))
+					;
+		}
+		if (data != NULL)
+			PQfreemem(data);
+		if (result == -1)
+		{
+			while (PQisBusy(conn) && prewarm_wait_socket(conn, WL_SOCKET_READABLE, deadline_us))
+				if (!PQconsumeInput(conn))
+					break;
+			if (!PQisBusy(conn))
+			{
+				PGresult *completion = PQgetResult(conn);
+				accepted = completion != NULL && PQresultStatus(completion) == PGRES_COMMAND_OK &&
+					strcmp(PQcmdStatus(completion), "COPY 0") == 0;
+				PQclear(completion);
+			}
+		}
+		confirmed = confirmed && accepted;
+		CLEANUP_AND_DISCONNECT(ps);
+	}
+	return confirmed;
 }
 
 static void

@@ -1,7 +1,7 @@
 use crate::compute::ComputeNode;
 use anyhow::{Context, Result, bail};
 use async_compression::tokio::bufread::ZstdEncoder;
-use compute_api::dsg_control::DsgOperationKey;
+use compute_api::dsg_control::{DsgOperationKey, prewarm_provider_operation_digest};
 use compute_api::responses::LfcOffloadState;
 use compute_api::responses::LfcPrewarmState;
 use http::StatusCode;
@@ -17,9 +17,11 @@ use uuid::Uuid;
 mod budget;
 mod managed;
 mod metadata;
+mod provider;
 mod task;
 
 pub(crate) use managed::{ManagedPrewarm, State as ManagedPrewarmState};
+pub(crate) use provider::ProviderCredentials;
 
 pub(crate) enum ManagedPrewarmStart {
     Accepted(ManagedPrewarmState),
@@ -411,7 +413,7 @@ impl ComputeNode {
             let connection_config = self.get_tokio_conn_conf(Some("compute_ctl:lfc_prewarm"));
             (source, token, connection_config)
         };
-        self.spawn_original_prewarm(source, token, connection_config, None);
+        self.spawn_original_prewarm(source, token, connection_config, None, None);
         Ok(true)
     }
 
@@ -423,6 +425,7 @@ impl ComputeNode {
         self: &Arc<Self>,
         origin: Uuid,
         key: DsgOperationKey,
+        provider: Option<ProviderCredentials>,
     ) -> Result<ManagedPrewarmStart> {
         self.schedule_original_prewarm_observation();
         let (source, token, connection_config) = {
@@ -430,8 +433,20 @@ impl ComputeNode {
             if state.lfc_prewarm_origin != origin {
                 return Ok(ManagedPrewarmStart::Stale);
             }
+            if let Some(provider) = &provider {
+                let spec = state.pspec.as_ref().context("original prewarm compute scope unavailable")?;
+                let storage = &spec.pageserver_conninfo;
+                let mut shards: Vec<_> = storage.shards.keys().copied().collect();
+                shards.sort_unstable();
+                let digest = prewarm_provider_operation_digest(
+                    &key, origin.as_bytes(), spec.tenant_id, spec.timeline_id,
+                    storage.shard_count, storage.stripe_size, &shards,
+                )?;
+                anyhow::ensure!(provider.matches(&digest, shards.len()), "original prewarm authorization differs from current plan");
+            }
             let revision = managed::Revision(key.issuer_epoch.get(), key.revision.get());
-            match state.lfc_managed_prewarm.admit(revision, &key) {
+            let provider_scoped = provider.is_some();
+            match state.lfc_managed_prewarm.admit(revision, &key, provider_scoped) {
                 managed::Admission::Replay(result) => return Ok(ManagedPrewarmStart::Accepted(result)),
                 managed::Admission::Stale => return Ok(ManagedPrewarmStart::Stale),
                 managed::Admission::Busy => return Ok(ManagedPrewarmStart::Busy),
@@ -442,10 +457,10 @@ impl ComputeNode {
                 return Ok(ManagedPrewarmStart::Busy);
             };
             let connection = self.get_tokio_conn_conf(Some("compute_ctl:lfc_prewarm"));
-            state.lfc_managed_prewarm.begin(revision, key.clone());
+            state.lfc_managed_prewarm.begin(revision, key.clone(), provider_scoped);
             (source, token, connection)
         };
-        self.spawn_original_prewarm(source, token, connection_config, Some(key));
+        self.spawn_original_prewarm(source, token, connection_config, Some(key), provider);
         Ok(ManagedPrewarmStart::Accepted(ManagedPrewarmState::Admitted))
     }
 
@@ -475,6 +490,7 @@ impl ComputeNode {
         token: CancellationToken,
         connection_config: tokio_postgres::Config,
         managed: Option<DsgOperationKey>,
+        provider: Option<ProviderCredentials>,
     ) {
         crate::metrics::LFC_PREWARMS.inc();
 
@@ -492,7 +508,7 @@ impl ComputeNode {
                 None
             };
             let mut exit = OriginalPrewarmExit::default();
-            let prewarm_state = match this.prewarm_impl(source, token, connection_config, &mut exit, managed.as_ref()).await
+            let prewarm_state = match this.prewarm_impl(source, token, connection_config, &mut exit, managed.as_ref(), provider.as_ref()).await
             {
                 Ok(state) => state,
                 Err(err) => {
@@ -538,6 +554,7 @@ impl ComputeNode {
         connection_config: tokio_postgres::Config,
         exit: &mut OriginalPrewarmExit,
         managed: Option<&DsgOperationKey>,
+        provider: Option<&ProviderCredentials>,
     ) -> Result<LfcPrewarmState> {
         #[cfg(feature = "testing")]
         fail::fail_point!("compute-prewarm", |_| bail!("compute-prewarm failpoint"));
@@ -564,7 +581,7 @@ impl ComputeNode {
                 );
                 self.state.lock().unwrap().lfc_managed_prewarm.worker_started(key);
             }
-            let operation = Self::prewarm_with_client(&client, source, token.clone(), connection_config, exit, policy, managed);
+            let operation = Self::prewarm_with_client(&client, source, token.clone(), connection_config, exit, policy, managed, provider);
             budget::run(policy, &token, operation).await
         }.await;
         finish_lfc_query(client, driver, outcome).await
@@ -578,6 +595,7 @@ impl ComputeNode {
         exit: &mut OriginalPrewarmExit,
         policy: budget::Policy,
         managed: Option<&DsgOperationKey>,
+        provider: Option<&ProviderCredentials>,
     ) -> Result<LfcPrewarmState> {
         let EndpointStoragePair {
             url,
@@ -684,9 +702,18 @@ impl ComputeNode {
         let uncompressed_len = uncompressed.len();
         info!(%url, "downloaded LFC state, uncompressed size {uncompressed_len}");
 
+        let sql = if provider.is_some() {
+            // This connection exclusively owns the original optional prewarm task.
+            // Disable bind values before any Pageserver credential is sent to PG.
+            client.batch_execute("SET log_parameter_max_length TO 0; SET log_parameter_max_length_on_error TO 0")
+                .await.context("preparing private original prewarm connection")?;
+            "SELECT neon.prewarm_local_cache_provider_task($1, $2, $3, $4)::text"
+        } else {
+            "SELECT neon.prewarm_local_cache_task($1, $2)::text"
+        };
         let statement = select! {
             _ = token.cancelled() => return Ok(LfcPrewarmState::Cancelled),
-            statement = client.prepare("SELECT neon.prewarm_local_cache_task($1, $2)::text") => statement,
+            statement = client.prepare(sql) => statement,
         }
         .context("preparing original LFC prewarm task")?;
         let pg_token = client.cancel_token();
@@ -746,7 +773,14 @@ impl ComputeNode {
             *exit = OriginalPrewarmExit::default();
             return Ok(LfcPrewarmState::Cancelled);
         }
-        let params: &[&(dyn postgres_types::ToSql + Sync)] = &[&uncompressed, &ticket.as_str()];
+        let worker_count = provider.map(ProviderCredentials::workers).unwrap_or(0);
+        let provider_wire = provider.map(ProviderCredentials::wire).unwrap_or_default();
+        let ticket_text = ticket.as_str();
+        let params: &[&(dyn postgres_types::ToSql + Sync)] = if provider.is_some() {
+            &[&uncompressed, &ticket_text, &worker_count, &provider_wire]
+        } else {
+            &[&uncompressed, &ticket_text]
+        };
 
         // BindComplete can stay buffered until Execute ends. Poll the original
         // query while dispatching CancelRequest on this dedicated connection.

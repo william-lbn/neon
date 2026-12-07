@@ -196,6 +196,7 @@ typedef struct LfcPrewarmWorkerArguments
 	uint64 sequence;
 	uint64 cache_generation;
 	uint32 communicator_slots;
+	uint32 provider_bytes;
 } LfcPrewarmWorkerArguments;
 StaticAssertDecl(sizeof(LfcPrewarmWorkerArguments) <= BGW_EXTRALEN,
 				 "original prewarm worker arguments exceed PG bound");
@@ -1352,6 +1353,8 @@ typedef struct LfcPrewarmTask
 	uint64 task_sequence;
 	bool identity_started;
 	bool dsm_creation_unknown;
+	uint8_t *provider_data;
+	size_t provider_bytes;
 } LfcPrewarmTask;
 
 
@@ -1662,6 +1665,18 @@ lfc_prewarm_finish_identity_locked(LfcPrewarmTask *task, bool workers_stopped,
  * 不吞掉原异常，不在锁内等待，不把“已发 SIGTERM”当作已退出。
  */
 static void
+lfc_prewarm_detach_manifest(LfcPrewarmTask *task)
+{
+	if (task->segment == NULL)
+		return;
+	if (task->provider_data != NULL)
+		explicit_bzero(task->provider_data, task->provider_bytes);
+	dsm_detach(task->segment);
+	task->segment = NULL;
+	task->provider_data = NULL;
+}
+
+static void
 lfc_prewarm_error_cleanup(int code, Datum arg)
 {
 	LfcPrewarmTask *task = (LfcPrewarmTask *) DatumGetPointer(arg);
@@ -1672,11 +1687,7 @@ lfc_prewarm_error_cleanup(int code, Datum arg)
 	{
 		bool held = LWLockHeldByMe(lfc_lock);
 
-		if (task->segment != NULL)
-		{
-			dsm_detach(task->segment);
-			task->segment = NULL;
-		}
+		lfc_prewarm_detach_manifest(task);
 		if (!held)
 			LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 		lfc_prewarm_finish_identity_locked(task, true, !task->dsm_creation_unknown);
@@ -1715,11 +1726,7 @@ lfc_prewarm_error_cleanup(int code, Datum arg)
 	if (stopped)
 	{
 		/* 没有 worker 再使用原段，先撤掉父 attachment 再允许后继。 */
-		if (task->segment != NULL)
-		{
-			dsm_detach(task->segment);
-			task->segment = NULL;
-		}
+		lfc_prewarm_detach_manifest(task);
 		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 		for (uint32 i = 0; i < lfc_ctl->n_prewarm_workers; i++)
 			if (!lfc_ctl->prewarm_workers[i].completed)
@@ -1746,7 +1753,7 @@ lfc_prewarm_error_cleanup(int code, Datum arg)
  */
 static void
 lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
-				LfcPrewarmReceipt *receipt)
+				LfcPrewarmReceipt *receipt, const LfcProviderBundle *provider)
 {
 	size_t fcs_chunk_size_log;
 	size_t n_entries;
@@ -1874,7 +1881,7 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 		if (!lfc_task_start_resources(&lfc_ctl->prewarm_identity, task->task_sequence))
 			elog(ERROR, "LFC: original prewarm resource phase changed");
 		task->dsm_creation_unknown = true;
-		seg = dsm_create(selected_size, 0);
+		seg = dsm_create(selected_size + (provider == NULL ? 0 : provider->length), 0);
 		task->segment = seg;
 		task->dsm_creation_unknown = false;
 		selected = (FileCacheState *) dsm_segment_address(seg);
@@ -1886,6 +1893,12 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 		memcpy(selected_bitmap, bitmap, (selected_blocks + 7) / 8);
 		if (selected_blocks % 8 != 0)
 			selected_bitmap[selected_blocks / 8] &= (1U << (selected_blocks % 8)) - 1;
+		if (provider != NULL)
+		{
+			task->provider_data = (uint8_t *) selected + selected_size;
+			task->provider_bytes = provider->length;
+			memcpy(task->provider_data, provider->bytes, provider->length);
+		}
 		NEON_INJECTION_POINT("neon-lfc-prewarm-after-dsm-create");
 		if (!lfc_task_run(&lfc_ctl->prewarm_identity, task->task_sequence))
 			elog(ERROR, "LFC: original prewarm execution identity changed");
@@ -1918,7 +1931,8 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 		lfc_ctl->prewarm_cache_generation = lfc_ctl->generation;
 		memset(lfc_ctl->prewarm_workers, 0, n_workers*sizeof(PrewarmWorkerState));
 		task->published = true;
-		arguments.version = lfc_static_envelope.present ? 2 : 1;
+		arguments.version = provider != NULL ? 3 : (lfc_static_envelope.present ? 2 : 1);
+		arguments.provider_bytes = task->provider_bytes;
 		arguments.communicator_slots = lfc_static_envelope.present ? prewarm_batch : 0;
 		arguments.workers = n_workers;
 		arguments.entries = n_entries;
@@ -2008,8 +2022,7 @@ lfc_prewarm_run(FileCacheState* fcs, uint32 n_workers, uint64 reservation,
 			}
 			LWLockRelease(lfc_lock);
 		}
-		dsm_detach(seg);
-		task->segment = NULL;
+		lfc_prewarm_detach_manifest(task);
 
 		LWLockAcquire(lfc_lock, LW_EXCLUSIVE);
 		lfc_prewarm_finish_identity_locked(task, true, true);
@@ -2033,7 +2046,7 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
     {
         ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("managed prewarm requires original task entry")));
     }
-	lfc_prewarm_run(fcs, n_workers, 0, NULL);
+	lfc_prewarm_run(fcs, n_workers, 0, NULL, NULL);
 }
 
 /* 请求许可短暂持原锁，网络和等待均在锁外；取消最长等待 50ms 后复核。
@@ -2119,6 +2132,9 @@ lfc_prewarm_main(Datum main_arg)
 	PrewarmWorkerState* ws;
 	uint32 worker_id = DatumGetInt32(main_arg);
 	LfcPrewarmWorkerArguments arguments;
+	LfcProviderBundle provider;
+	uint64 deadline = 0;
+	bool provider_confirmed = true;
 
 	AmPrewarmWorker = true;
 
@@ -2126,9 +2142,10 @@ lfc_prewarm_main(Datum main_arg)
 	BackgroundWorkerUnblockSignals();
 
 	memcpy(&arguments, MyBgworkerEntry->bgw_extra, sizeof(arguments));
-	if ((arguments.version != 1 && arguments.version != 2) || arguments.worker_id != worker_id ||
+	if (arguments.version < 1 || arguments.version > 3 || arguments.worker_id != worker_id ||
 		arguments.workers == 0 || arguments.workers > MAX_PREWARM_WORKERS ||
-		worker_id >= arguments.workers || arguments.entries == 0 || arguments.batch == 0)
+		worker_id >= arguments.workers || arguments.entries == 0 || arguments.batch == 0 ||
+		(arguments.version == 3) != (arguments.provider_bytes != 0))
 		elog(ERROR, "LFC: invalid original prewarm worker arguments");
 	lfc_worker_sequence = arguments.sequence;
 	lfc_worker_cache_generation = arguments.cache_generation;
@@ -2142,12 +2159,13 @@ lfc_prewarm_main(Datum main_arg)
 		LWLockRelease(lfc_lock);
 		return; /* 已退役的注册记录不能附着后继 DSM 或写入新代缓存。 */
 	}
+	deadline = lfc_ctl->prewarm_deadline_us;
 	LWLockRelease(lfc_lock);
 	/* 无数据库连接的 BGW 也须拥有原同步 pin/DSM 的错误和退出清理。 */
 	if (CurrentResourceOwner == NULL)
 		CreateAuxProcessResourceOwner();
 
-    if (arguments.version == 2)
+    if (arguments.version >= 2)
     {
         if (!lfc_static_envelope.present || !lfc_static_envelope.enabled ||
             arguments.communicator_slots != arguments.batch || arguments.batch > lfc_static_envelope.batch_pages_max ||
@@ -2177,6 +2195,16 @@ lfc_prewarm_main(Datum main_arg)
 		VARSIZE(fcs) != sizeof(FileCacheState) + arguments.entries * sizeof(BufferTag) +
 			(((size_t) arguments.entries << fcs_chunk_size_log) + 7) / 8)
 		elog(ERROR, "LFC: original prewarm manifest differs from registration");
+	if (arguments.version == 3)
+	{
+		size_t manifest = VARSIZE(fcs);
+		size_t mapped = dsm_segment_map_length(seg);
+		if (deadline == 0 || mapped < manifest || mapped - manifest < arguments.provider_bytes ||
+			!lfc_provider_read_bundle((const uint8_t *) fcs + manifest, arguments.provider_bytes,
+									  n_workers, MAX_SHARDS, &provider))
+			elog(ERROR, "original prewarm provider credentials differ from registration");
+		pageserver_bind_prewarm(&provider, worker_id);
+	}
 	max_prefetch_pages = (size_t) arguments.entries << fcs_chunk_size_log;
 	ws = &lfc_ctl->prewarm_workers[worker_id];
 	bitmap = FILE_CACHE_STATE_BITMAP(fcs);
@@ -2253,6 +2281,9 @@ lfc_prewarm_main(Datum main_arg)
 	 * connection to PS dropped just after return from this function.
 	 */
 	Assert(n_sent == n_received || lfc_prewarm_is_canceled());
+	if (arguments.version == 3)
+		provider_confirmed = n_sent == n_received && n_sent == successful_replies &&
+			!lfc_prewarm_is_canceled() && pageserver_finish_prewarm(deadline);
 	/* 收到/处理请求不等于页面已入缓存；日志使用原实际 loaded/skipped 计数。 */
 	elog(LOG, "LFC: worker %d complete prewarming: loaded %u pages, skipped %u pages",
 		 worker_id, ws->prewarmed_pages, ws->skipped_pages);
@@ -2266,7 +2297,7 @@ lfc_prewarm_main(Datum main_arg)
 	{
 		/* An exact PageServer response was matched for each requested page
 		 * before ending this worker. Protocol 2 does not echo request identity. */
-		if (lfc_prewarm_worker_current_locked() &&
+		if (lfc_prewarm_worker_current_locked() && provider_confirmed &&
 			(n_sent == 0 || neon_protocol_version >= 3) &&
 			n_sent == successful_replies && n_sent == n_received &&
 			n_sent <= UINT32_MAX && communicator_prewarm_response_set_intact())
@@ -3849,9 +3880,28 @@ lfc_prewarm_abandon_guarded(int code, Datum arg)
 	LWLockRelease(lfc_lock);
 }
 
-PG_FUNCTION_INFO_V1(prewarm_local_cache_task);
-Datum
-prewarm_local_cache_task(PG_FUNCTION_ARGS)
+static void
+lfc_prewarm_read_provider(FunctionCallInfo fcinfo, uint32 workers, LfcProviderBundle *provider)
+{
+	LfcNativePrewarmCost cost = lfc_native_prewarm_cost();
+	uint64 required = cost.required;
+	bytea *value;
+	/* Charge the Bind copies, DSM, and all extra libpq credentials to the existing
+	 * managed PG-private reservation before consuming any additional credentials. */
+	if (!cost.supported || !lfc_prewarm_cost_add(&required, 8 * (uint64) LFC_PROVIDER_BUNDLE_MAX) ||
+		required > lfc_static_envelope.pg_private_reserve_bytes || neon_protocol_version != 3 ||
+		strcmp(GetConfigOption("log_parameter_max_length", false, false), "0") != 0 ||
+		strcmp(GetConfigOption("log_parameter_max_length_on_error", false, false), "0") != 0 ||
+		toast_raw_datum_size(PG_GETARG_DATUM(3)) > VARHDRSZ + LFC_PROVIDER_BUNDLE_MAX)
+		elog(ERROR, "original prewarm provider budget or private connection unavailable");
+	value = PG_GETARG_BYTEA_PP(3);
+	if (!lfc_provider_read_bundle((const uint8_t *) VARDATA_ANY(value), VARSIZE_ANY_EXHDR(value),
+								 workers, MAX_SHARDS, provider))
+		elog(ERROR, "invalid original prewarm provider credentials");
+}
+
+static Datum
+lfc_prewarm_local_task(FunctionCallInfo fcinfo, bool scoped)
 {
 	char ticket[LFC_TASK_TOKEN_LENGTH + 1];
 	uint64 sequence;
@@ -3878,12 +3928,15 @@ prewarm_local_cache_task(PG_FUNCTION_ARGS)
 
         FileCacheState *state;
         uint32 workers = PG_GETARG_UINT32(2);
+		LfcProviderBundle provider;
+		if (scoped)
+			lfc_prewarm_read_provider(fcinfo, workers, &provider);
         if (lfc_static_envelope.present &&
             toast_raw_datum_size(PG_GETARG_DATUM(0)) > lfc_static_envelope.metadata_decoded_max_bytes)
             ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("original prewarm metadata exceeds static budget")));
         state = (FileCacheState *) PG_GETARG_BYTEA_P(0);
 
-		lfc_prewarm_run(state, workers, sequence, &receipt);
+		lfc_prewarm_run(state, workers, sequence, &receipt, scoped ? &provider : NULL);
 		if (receipt.sequence == 0)
 		{
 			/* 被禁用/已满等正常跳过没有启动资源，也不读另一任务的页数。 */
@@ -3900,6 +3953,20 @@ prewarm_local_cache_task(PG_FUNCTION_ARGS)
 	PG_END_ENSURE_ERROR_CLEANUP(lfc_prewarm_abandon_guarded, PointerGetDatum(guard));
 	pfree(guard);
 	return result;
+}
+
+PG_FUNCTION_INFO_V1(prewarm_local_cache_task);
+Datum
+prewarm_local_cache_task(PG_FUNCTION_ARGS)
+{
+	return lfc_prewarm_local_task(fcinfo, false);
+}
+
+PG_FUNCTION_INFO_V1(prewarm_local_cache_provider_task);
+Datum
+prewarm_local_cache_provider_task(PG_FUNCTION_ARGS)
+{
+	return lfc_prewarm_local_task(fcinfo, true);
 }
 
 PG_FUNCTION_INFO_V1(get_prewarm_info);
