@@ -46,10 +46,6 @@ pub(in crate::http) fn router(compute_id: String, jwks: JwkSet) -> Router<Arc<Co
         .route("/dsg/v1/cache/prewarm", get(prewarm::origin).post(prewarm::start))
         .route("/dsg/v1/cache/prewarm/status", post(prewarm::status))
         .route("/dsg/v1/cache/prewarm/provider-plan", post(prewarm::provider_plan))
-        .route(
-            "/dsg/v1/cache/prewarm/scoped-start",
-            post(prewarm::start_scoped).layer(DefaultBodyLimit::max(80 * 1024)),
-        )
         .route("/dsg/v1/cache/prewarm/cancel", post(prewarm::cancel))
         .route("/dsg/v1/cache/lfc/allocate", post(lfc_allocate))
         .route("/dsg/v1/cache/lfc/status", post(lfc_allocation_status))
@@ -148,6 +144,14 @@ pub(in crate::http) fn router(compute_id: String, jwks: JwkSet) -> Router<Arc<Co
             compute_id, jwks,
         )))
         // 能力/观察结果与boot和当前事实绑定，禁止中间缓存重放旧状态；认证失败亦不缓存。
+        .layer(axum::middleware::map_response(no_store))
+}
+
+pub(in crate::http) fn private_prewarm_router(compute_id: String, jwks: JwkSet) -> Router<Arc<ComputeNode>> {
+    Router::new()
+        .route("/dsg/v1/cache/prewarm/scoped-start", post(prewarm::start_scoped))
+        .layer(DefaultBodyLimit::max(80 * 1024))
+        .layer(AsyncRequireAuthorizationLayer::new(DsgAuthorize::new(compute_id, jwks)))
         .layer(axum::middleware::map_response(no_store))
 }
 

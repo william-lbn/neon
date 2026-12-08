@@ -243,6 +243,15 @@ impl Server {
 
     pub fn launch(self, compute: &Arc<ComputeNode>) {
         let state = Arc::clone(compute);
+        if let Server::External { config, compute_id, .. } = &self {
+            let private = super::routes::dsg::private_prewarm_router(compute_id.clone(), config.jwks.clone())
+                .with_state(state.clone());
+            tokio::spawn(async move {
+                if let Err(error) = super::private_prewarm::serve(private).await {
+                    tracing::error!(error = %error, "private Compute prewarm endpoint unavailable");
+                }
+            });
+        }
 
         info!("Launching the {} server", self);
 

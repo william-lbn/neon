@@ -9,6 +9,7 @@ use tracing::error;
 mod extract;
 mod headers;
 mod middleware;
+mod private_prewarm;
 mod routes;
 pub mod server;
 
