@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     compute::ComputeNode,
-    compute_prewarm::{ManagedPrewarmStart, ManagedPrewarmState, ProviderCredentials},
+    compute_prewarm::{ManagedPrewarmStart, ManagedPrewarmState, ProviderCredentials, ScopedPageServiceEndpoint},
     http::{JsonResponse, extract::Json},
 };
 
@@ -32,6 +32,7 @@ pub(super) struct Intent {
 pub(super) struct ScopedStart {
     intent: Intent,
     operation_digest: String,
+    provider_endpoints: Vec<ScopedPageServiceEndpoint>,
     worker_credentials: Vec<Vec<String>>,
 }
 
@@ -221,13 +222,21 @@ pub(super) async fn start_scoped(
     Extension(claims): Extension<DsgHttpClaims>,
     Json(request): Json<ScopedStart>,
 ) -> Response {
-    let ScopedStart { intent, operation_digest, worker_credentials } = request;
+    let ScopedStart { intent, operation_digest, provider_endpoints, worker_credentials } = request;
     if let Err(code) = authorize(&intent, &claims, true) {
         return JsonResponse::error(code, "invalid original prewarm intent");
     }
-    let Ok(provider) = ProviderCredentials::new(operation_digest, worker_credentials) else {
+    let Ok(provider) = ProviderCredentials::new(operation_digest, provider_endpoints, worker_credentials) else {
         return JsonResponse::error(StatusCode::BAD_REQUEST, "invalid original prewarm Worker credentials");
     };
+    let Some(ca) = std::env::var_os("NEON_DSG_PREWARM_CA_FILE").map(std::path::PathBuf::from) else {
+        return JsonResponse::error(StatusCode::SERVICE_UNAVAILABLE, "original prewarm trust source unavailable");
+    };
+    if !ca.is_absolute() || !tokio::fs::metadata(&ca).await
+        .is_ok_and(|meta| meta.is_file() && (1..=65536).contains(&meta.len()))
+    {
+        return JsonResponse::error(StatusCode::SERVICE_UNAVAILABLE, "original prewarm trust source unavailable");
+    }
     start_original(&compute, &claims, intent, Some(provider)).await
 }
 

@@ -21,7 +21,7 @@ mod provider;
 mod task;
 
 pub(crate) use managed::{ManagedPrewarm, State as ManagedPrewarmState};
-pub(crate) use provider::ProviderCredentials;
+pub(crate) use provider::{ProviderCredentials, ScopedPageServiceEndpoint};
 
 pub(crate) enum ManagedPrewarmStart {
     Accepted(ManagedPrewarmState),

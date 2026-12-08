@@ -459,9 +459,11 @@ pageserver_connect(shardno_t shard_no, int elevel)
 	{
 	case PS_Disconnected:
 	{
-		const char *keywords[7];
-		const char *values[7];
+		const char *keywords[9];
+		const char *values[9];
 		char scoped_password[LFC_PROVIDER_TOKEN_MAX + 1];
+		char scoped_host[LFC_PROVIDER_HOST_MAX + 1];
+		char scoped_port[6];
 		char pid_str[16] = { 0 };
 		char endpoint_str[36] = { 0 };
 		int			n_pgsql_params;
@@ -532,30 +534,49 @@ pageserver_connect(shardno_t shard_no, int elevel)
 		values[n_pgsql_params] = (const char*) pid_str;
 		n_pgsql_params++;
 
-		keywords[n_pgsql_params] = "dbname";
-		values[n_pgsql_params] = connstr;
-		n_pgsql_params++;
-
 		if (scoped)
 		{
+			const uint8_t *host;
 			const uint8_t *token;
-			size_t length;
-			if (!lfc_provider_worker_token(&prewarm_provider, prewarm_provider_worker, shard_no, &token, &length))
-				elog(ERROR, "original prewarm shard credential unavailable");
-			memcpy(scoped_password, token, length);
-			scoped_password[length] = '\0';
+			size_t host_length;
+			size_t token_length;
+			unsigned port;
+			const char *ca_path = getenv("NEON_DSG_PREWARM_CA_FILE");
+
+			if (ca_path == NULL || ca_path[0] != '/')
+				elog(ERROR, "original prewarm trust source unavailable");
+			if (!lfc_provider_shard_endpoint(&prewarm_provider, shard_no, &host, &host_length, &port) ||
+				!lfc_provider_worker_token(&prewarm_provider, prewarm_provider_worker, shard_no, &token, &token_length))
+				elog(ERROR, "original prewarm shard endpoint or credential unavailable");
+			memcpy(scoped_host, host, host_length);
+			scoped_host[host_length] = '\0';
+			snprintf(scoped_port, sizeof(scoped_port), "%u", port);
+			memcpy(scoped_password, token, token_length);
+			scoped_password[token_length] = '\0';
+			keywords[n_pgsql_params] = "host";
+			values[n_pgsql_params++] = scoped_host;
+			keywords[n_pgsql_params] = "port";
+			values[n_pgsql_params++] = scoped_port;
 			keywords[n_pgsql_params] = "password";
 			values[n_pgsql_params++] = scoped_password;
 			keywords[n_pgsql_params] = "sslmode";
 			values[n_pgsql_params++] = "verify-full";
 			keywords[n_pgsql_params] = "gssencmode";
 			values[n_pgsql_params++] = "disable";
+			keywords[n_pgsql_params] = "sslrootcert";
+			values[n_pgsql_params++] = ca_path;
 		}
-		else if (neon_auth_token)
+		else
 		{
-			keywords[n_pgsql_params] = "password";
-			values[n_pgsql_params] = neon_auth_token;
+			keywords[n_pgsql_params] = "dbname";
+			values[n_pgsql_params] = connstr;
 			n_pgsql_params++;
+			if (neon_auth_token)
+			{
+				keywords[n_pgsql_params] = "password";
+				values[n_pgsql_params] = neon_auth_token;
+				n_pgsql_params++;
+			}
 		}
 
 		{
@@ -586,7 +607,7 @@ pageserver_connect(shardno_t shard_no, int elevel)
 		keywords[n_pgsql_params] = NULL;
 		values[n_pgsql_params] = NULL;
 
-		shard->conn = PQconnectStartParams(keywords, values, 1);
+		shard->conn = PQconnectStartParams(keywords, values, scoped ? 0 : 1);
 		if (scoped)
 			explicit_bzero(scoped_password, sizeof(scoped_password));
 		if (PQstatus(shard->conn) == CONNECTION_BAD)

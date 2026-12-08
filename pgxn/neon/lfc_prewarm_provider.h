@@ -8,8 +8,9 @@
 /* Only the original reservation may carry this bounded row-major bundle. */
 #define LFC_PROVIDER_BUNDLE_HEADER 8
 #define LFC_PROVIDER_TOKEN_MAX 2048
+#define LFC_PROVIDER_HOST_MAX 253
 #define LFC_PROVIDER_BUNDLE_MAX (64 * 1024)
-#define LFC_PROVIDER_WIRE_VERSION 1
+#define LFC_PROVIDER_WIRE_VERSION 2
 
 typedef struct LfcProviderBundle
 {
@@ -17,7 +18,37 @@ typedef struct LfcProviderBundle
 	size_t length;
 	unsigned workers;
 	unsigned shards;
+	size_t tokens_offset;
 } LfcProviderBundle;
+
+static inline bool
+lfc_provider_dns_name(const uint8_t *data, size_t length)
+{
+	size_t label_size = 0;
+	bool ending_hyphen = false;
+
+	if (length == 0 || length > LFC_PROVIDER_HOST_MAX)
+		return false;
+	for (size_t i = 0; i < length; i++)
+	{
+		uint8_t c = data[i];
+
+		if (c == '.')
+		{
+			if (label_size == 0 || ending_hyphen)
+				return false;
+			label_size = 0;
+			continue;
+		}
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			  (c == '-' && label_size != 0)))
+			return false;
+		ending_hyphen = c == '-';
+		if (++label_size > 63)
+			return false;
+	}
+	return label_size != 0 && !ending_hyphen;
+}
 
 static inline bool
 lfc_provider_token_format(const uint8_t *data, size_t length)
@@ -63,9 +94,24 @@ lfc_provider_read_bundle(const uint8_t *data, size_t length,
 		return false;
 	count_hi = data[6];
 	count_lo = data[7];
-	bundle = (LfcProviderBundle) {data, length, workers, (count_hi << 8) | count_lo};
+	bundle = (LfcProviderBundle) {data, length, workers, (count_hi << 8) | count_lo, 0};
 	if (bundle.shards == 0 || bundle.shards > max_shards)
 		return false;
+
+	for (unsigned shard = 0; shard < bundle.shards; shard++)
+	{
+		size_t host_length;
+
+		if (length - position < 3)
+			return false;
+		host_length = data[position];
+		if ((data[position + 1] == 0 && data[position + 2] == 0) ||
+			length - position - 3 < host_length ||
+			!lfc_provider_dns_name(data + position + 3, host_length))
+			return false;
+		position += 3 + host_length;
+	}
+	bundle.tokens_offset = position;
 
 	for (unsigned worker = 0; worker < workers; worker++)
 	{
@@ -89,12 +135,28 @@ lfc_provider_read_bundle(const uint8_t *data, size_t length,
 	return true;
 }
 
-/* Only a fully validated bundle is accepted here. A missing shard cannot fall back. */
+/* These accessors only receive a previously validated, immutable DSM bundle. */
+static inline bool
+lfc_provider_shard_endpoint(const LfcProviderBundle *bundle, unsigned shard,
+							const uint8_t **host, size_t *length, unsigned *port)
+{
+	const uint8_t *position = bundle->bytes + LFC_PROVIDER_BUNDLE_HEADER;
+
+	if (shard >= bundle->shards)
+		return false;
+	for (unsigned i = 0; i < shard; i++)
+		position += 3 + position[0];
+	*length = position[0];
+	*port = ((unsigned) position[1] << 8) | position[2];
+	*host = position + 3;
+	return true;
+}
+
 static inline bool
 lfc_provider_worker_token(const LfcProviderBundle *bundle, unsigned worker,
 						  unsigned shard, const uint8_t **token, size_t *length)
 {
-	const uint8_t *position = bundle->bytes + LFC_PROVIDER_BUNDLE_HEADER;
+	const uint8_t *position = bundle->bytes + bundle->tokens_offset;
 	size_t index;
 
 	if (worker >= bundle->workers || shard >= bundle->shards)
