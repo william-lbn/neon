@@ -15,6 +15,7 @@ pub const DEFAULT_GRPC_LISTEN_PORT: u16 = 51051; // storage-broker already uses 
 
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
 use std::time::Duration;
@@ -187,6 +188,7 @@ pub struct ConfigToml {
     pub listen_http_addr: String,
     pub listen_https_addr: Option<String>,
     pub listen_grpc_addr: Option<String>,
+    pub prewarm_service: Option<PrewarmServiceConfig>,
     pub ssl_key_file: Utf8PathBuf,
     pub ssl_cert_file: Utf8PathBuf,
     #[serde(with = "humantime_serde")]
@@ -275,6 +277,16 @@ pub struct ConfigToml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_layer_generation_large_timeline_threshold: Option<u64>,
     pub force_metric_collection_on_scrape: bool,
+}
+
+/// Private DSGA prewarm listeners. Neither endpoint accepts regular Pageserver credentials.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrewarmServiceConfig {
+    pub listen_pg_addr: SocketAddr,
+    pub listen_https_addr: SocketAddr,
+    pub worker_public_key_path: Utf8PathBuf,
+    pub management_public_key_path: Utf8PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -723,6 +735,7 @@ impl Default for ConfigToml {
             listen_http_addr: (DEFAULT_HTTP_LISTEN_ADDR.to_string()),
             listen_https_addr: (None),
             listen_grpc_addr: None, // TODO: default to 127.0.0.1:51051
+            prewarm_service: None,
             ssl_key_file: Utf8PathBuf::from(DEFAULT_SSL_KEY_FILE),
             ssl_cert_file: Utf8PathBuf::from(DEFAULT_SSL_CERT_FILE),
             ssl_cert_reload_period: Duration::from_secs(60),

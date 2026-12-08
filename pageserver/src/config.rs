@@ -17,6 +17,7 @@ use once_cell::sync::OnceCell;
 use pageserver_api::config::{
     DiskUsageEvictionTaskConfig, MaxGetVectoredKeys, MaxVectoredReadBytes,
     PageServicePipeliningConfig, PageServicePipeliningConfigPipelined, PostHogConfig,
+    PrewarmServiceConfig,
 };
 use pageserver_api::models::ImageCompressionAlgorithm;
 use pageserver_api::shard::TenantShardId;
@@ -33,6 +34,55 @@ use crate::tenant::storage_layer::inmemory_layer::IndexEntry;
 use crate::tenant::{TENANTS_SEGMENT_NAME, TIMELINES_SEGMENT_NAME};
 use crate::virtual_file::io_engine;
 use crate::{TENANT_HEATMAP_BASENAME, TENANT_LOCATION_CONFIG_NAME, virtual_file};
+
+fn validate_prewarm_service(
+    service: Option<&PrewarmServiceConfig>,
+    dev_mode: bool,
+) -> anyhow::Result<()> {
+    if let Some(service) = service {
+        ensure!(!dev_mode, "private prewarm requires production mode");
+        ensure!(
+            service.listen_pg_addr.port() != 0
+                && service.listen_https_addr.port() != 0
+                && service.listen_pg_addr.port() != service.listen_https_addr.port(),
+            "private prewarm requires distinct fixed listen ports"
+        );
+        ensure!(
+            service.worker_public_key_path.canonicalize_utf8()?
+                != service.management_public_key_path.canonicalize_utf8()?,
+            "private prewarm requires distinct worker and management key sources"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn dsga_private_prewarm_validates_independent_production_listeners() {
+    let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"));
+    let worker = root.join("Cargo.toml");
+    let management = root.join("src/config.rs");
+    let mut service = PrewarmServiceConfig {
+        listen_pg_addr: "127.0.0.1:6401".parse().unwrap(),
+        listen_https_addr: "127.0.0.1:9443".parse().unwrap(),
+        worker_public_key_path: worker.clone(),
+        management_public_key_path: management.clone(),
+    };
+
+    let default_config = pageserver_api::config::ConfigToml::default();
+    assert!(default_config.prewarm_service.is_none());
+    assert!(matches!(default_config.pg_auth_type, AuthType::Trust));
+    assert!(!default_config.enable_tls_page_service_api);
+    assert!(validate_prewarm_service(None, true).is_ok());
+    assert!(validate_prewarm_service(Some(&service), false).is_ok());
+    assert!(validate_prewarm_service(Some(&service), true).is_err());
+
+    service.management_public_key_path = worker;
+    assert!(validate_prewarm_service(Some(&service), false).is_err());
+    service.management_public_key_path = management;
+    service.listen_https_addr = service.listen_pg_addr;
+    assert!(validate_prewarm_service(Some(&service), false).is_err());
+}
 
 /// Global state of pageserver.
 ///
@@ -57,6 +107,7 @@ pub struct PageServerConf {
 
     /// Example (default): 127.0.0.1:64000
     pub listen_pg_addr: String,
+    pub prewarm_service: Option<PrewarmServiceConfig>,
     /// Example (default): 127.0.0.1:9898
     pub listen_http_addr: String,
     /// Example: 127.0.0.1:9899
@@ -375,6 +426,7 @@ impl PageServerConf {
     ) -> anyhow::Result<Self> {
         let pageserver_api::config::ConfigToml {
             listen_pg_addr,
+            prewarm_service,
             listen_http_addr,
             listen_https_addr,
             listen_grpc_addr,
@@ -449,6 +501,7 @@ impl PageServerConf {
             // fields that are already fully validated by the ConfigToml Deserialize impl
             // ------------------------------------------------------------
             listen_pg_addr,
+            prewarm_service,
             listen_http_addr,
             listen_https_addr,
             listen_grpc_addr,
@@ -564,6 +617,8 @@ impl PageServerConf {
         // ------------------------------------------------------------
         // custom validation code that covers more than one field in isolation
         // ------------------------------------------------------------
+
+        validate_prewarm_service(conf.prewarm_service.as_ref(), conf.dev_mode)?;
 
         if [conf.http_auth_type, conf.pg_auth_type, conf.grpc_auth_type]
             .contains(&AuthType::NeonJWT)

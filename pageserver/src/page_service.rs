@@ -135,15 +135,45 @@ pub struct Connections {
     gate: Gate,
 }
 
+pub enum ListenerAuth {
+    Regular {
+        jwt: Option<Arc<SwappableJwtAuth>>,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    },
+    Prewarm {
+        jwt: Arc<SwappableJwtAuth>,
+        tls: Arc<rustls::ServerConfig>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum JwtPolicy {
+    Regular,
+    RegularAndPrewarm,
+    PrewarmOnly,
+}
+
 pub fn spawn(
     conf: &'static PageServerConf,
     tenant_manager: Arc<TenantManager>,
-    pg_auth: Option<Arc<SwappableJwtAuth>>,
+    auth: ListenerAuth,
     perf_trace_dispatch: Option<Dispatch>,
     tcp_listener: tokio::net::TcpListener,
-    tls_config: Option<Arc<rustls::ServerConfig>>,
     feature_resolver: FeatureResolver,
 ) -> Listener {
+    let (auth, auth_type, tls_config, jwt_policy) = match auth {
+        ListenerAuth::Regular { jwt, tls } => {
+            let policy = if conf.prewarm_service.is_none() && tls.is_some() {
+                JwtPolicy::RegularAndPrewarm
+            } else {
+                JwtPolicy::Regular
+            };
+            (jwt, conf.pg_auth_type, tls, policy)
+        }
+        ListenerAuth::Prewarm { jwt, tls } => {
+            (Some(jwt), AuthType::NeonJWT, Some(tls), JwtPolicy::PrewarmOnly)
+        }
+    };
     let cancel = CancellationToken::new();
     let libpq_ctx = RequestContext::todo_child(
         TaskKind::LibpqEndpointListener,
@@ -158,11 +188,12 @@ pub fn spawn(
         libpq_listener_main(
             conf,
             tenant_manager,
-            pg_auth,
+            auth,
             perf_trace_dispatch,
             tcp_listener,
-            conf.pg_auth_type,
+            auth_type,
             tls_config,
+            jwt_policy,
             conf.page_service_pipelining.clone(),
             feature_resolver,
             libpq_ctx,
@@ -214,7 +245,7 @@ impl Connections {
 /// open connections.
 ///
 #[allow(clippy::too_many_arguments)]
-pub async fn libpq_listener_main(
+async fn libpq_listener_main(
     conf: &'static PageServerConf,
     tenant_manager: Arc<TenantManager>,
     auth: Option<Arc<SwappableJwtAuth>>,
@@ -222,6 +253,7 @@ pub async fn libpq_listener_main(
     listener: tokio::net::TcpListener,
     auth_type: AuthType,
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    jwt_policy: JwtPolicy,
     pipelining_config: PageServicePipeliningConfig,
     feature_resolver: FeatureResolver,
     listener_ctx: RequestContext,
@@ -266,6 +298,7 @@ pub async fn libpq_listener_main(
                     socket,
                     auth_type,
                     tls_config.clone(),
+                    jwt_policy,
                     pipelining_config.clone(),
                     feature_resolver.clone(),
                     connection_ctx,
@@ -309,6 +342,7 @@ async fn page_service_conn_main(
     socket: tokio::net::TcpStream,
     auth_type: AuthType,
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    jwt_policy: JwtPolicy,
     pipelining_config: PageServicePipeliningConfig,
     feature_resolver: FeatureResolver,
     connection_ctx: RequestContext,
@@ -373,6 +407,7 @@ async fn page_service_conn_main(
     let mut conn_handler = PageServerHandler::new(
         tenant_manager,
         auth,
+        jwt_policy,
         pipelining_config,
         conf.get_vectored_concurrent_io,
         perf_span_fields,
@@ -412,6 +447,7 @@ async fn page_service_conn_main(
 /// Page service connection handler.
 struct PageServerHandler {
     auth: Option<Arc<SwappableJwtAuth>>,
+    jwt_policy: JwtPolicy,
     claims: Option<ConnectionClaims>,
 
     /// The context created for the lifetime of the connection
@@ -438,6 +474,16 @@ struct PageServerHandler {
 enum ConnectionClaims {
     Regular(Claims),
     Prewarm(Option<crate::prewarm::WorkerClaims>),
+}
+
+fn decode_prewarm_worker(
+    auth: &SwappableJwtAuth,
+    token: &str,
+) -> Result<ConnectionClaims, QueryError> {
+    let worker: TokenData<crate::prewarm::WorkerClaims> = auth
+        .decode_for_audience(token, crate::prewarm::AUDIENCE)
+        .map_err(|err| QueryError::Unauthorized(err.0))?;
+    Ok(ConnectionClaims::Prewarm(Some(worker.claims)))
 }
 
 struct TimelineHandles {
@@ -921,6 +967,7 @@ impl PageServerHandler {
     pub fn new(
         tenant_manager: Arc<TenantManager>,
         auth: Option<Arc<SwappableJwtAuth>>,
+        jwt_policy: JwtPolicy,
         pipelining_config: PageServicePipeliningConfig,
         get_vectored_concurrent_io: GetVectoredConcurrentIo,
         perf_span_fields: ConnectionPerfSpanFields,
@@ -931,6 +978,7 @@ impl PageServerHandler {
     ) -> Self {
         PageServerHandler {
             auth,
+            jwt_policy,
             claims: None,
             connection_ctx,
             perf_span_fields,
@@ -3175,24 +3223,26 @@ where
 {
     fn check_auth_jwt(
         &mut self,
-        pgb: &mut PostgresBackend<IO>,
+        _pgb: &mut PostgresBackend<IO>,
         jwt_response: &[u8],
     ) -> Result<(), QueryError> {
         // this unwrap is never triggered, because check_auth_jwt only called when auth_type is NeonJWT
         // which requires auth to be present
         let auth = self.auth.as_ref().unwrap();
         let token = str::from_utf8(jwt_response).context("jwt response is not UTF-8")?;
-        let data: TokenData<Claims> = match auth.decode(token) {
-            Ok(regular) => regular,
-            // 当后端配置 TLS 时，启动协商在到达认证前已强制完成 TLS。
-            Err(_) if pgb.tls_config.is_some() => {
-                let worker: TokenData<crate::prewarm::WorkerClaims> = auth
-                    .decode_for_audience(token, crate::prewarm::AUDIENCE)
-                    .map_err(|err| QueryError::Unauthorized(err.0))?;
-                self.claims = Some(ConnectionClaims::Prewarm(Some(worker.claims)));
+        let data: TokenData<Claims> = match self.jwt_policy {
+            JwtPolicy::Regular | JwtPolicy::RegularAndPrewarm => match auth.decode(token) {
+                Ok(regular) => regular,
+                Err(_) if matches!(self.jwt_policy, JwtPolicy::RegularAndPrewarm) => {
+                    self.claims = Some(decode_prewarm_worker(auth, token)?);
+                    return Ok(());
+                }
+                Err(err) => return Err(QueryError::Unauthorized(err.0)),
+            },
+            JwtPolicy::PrewarmOnly => {
+                self.claims = Some(decode_prewarm_worker(auth, token)?);
                 return Ok(());
             }
-            Err(err) => return Err(QueryError::Unauthorized(err.0)),
         };
 
         if matches!(data.claims.scope, Scope::Tenant) && data.claims.tenant_id.is_none() {

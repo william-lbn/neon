@@ -425,6 +425,21 @@ fn start_pageserver(
     // support enabling keepalives while using the default OS sysctls.
     setsockopt(&pageserver_listener, sockopt::KeepAlive, &true)?;
 
+    let (prewarm_pg, prewarm_https) = match &conf.prewarm_service {
+        None => (None, None),
+        Some(service) => {
+            let pg = tcp_listener::bind(service.listen_pg_addr)?;
+            setsockopt(&pg, sockopt::KeepAlive, &true)?;
+            let https = tcp_listener::bind(service.listen_https_addr)?;
+            let worker = JwtAuth::from_key_path(&service.worker_public_key_path)?;
+            let management = JwtAuth::from_key_path(&service.management_public_key_path)?;
+            (
+                Some((pg, Arc::new(SwappableJwtAuth::new(worker)))),
+                Some((https, Arc::new(SwappableJwtAuth::new(management)))),
+            )
+        }
+    };
+
     let mut grpc_listener = None;
     if let Some(grpc_addr) = &conf.listen_grpc_addr {
         info!(
@@ -489,6 +504,7 @@ fn start_pageserver(
     }
 
     let tls_server_config = if conf.listen_https_addr.is_some() || conf.enable_tls_page_service_api
+        || conf.prewarm_service.is_some()
     {
         let resolver = BACKGROUND_RUNTIME.block_on(ReloadingCertificateResolver::new(
             "main",
@@ -706,7 +722,7 @@ fn start_pageserver(
 
     // Start up the service to handle HTTP mgmt API request. We created the
     // listener earlier already.
-    let (http_endpoint_listener, https_endpoint_listener) = {
+    let (http_endpoint_listener, https_endpoint_listener, prewarm_https_endpoint) = {
         let _rt_guard = MGMT_REQUEST_RUNTIME.enter(); // for hyper
 
         let router_state = Arc::new(
@@ -745,7 +761,7 @@ fn start_pageserver(
 
         let https_task = match https_listener {
             Some(https_listener) => {
-                let router = http::make_router(router_state, launch_ts, http_auth.clone(), true)?
+                let router = http::make_router(router_state.clone(), launch_ts, http_auth.clone(), true)?
                     .build()
                     .map_err(|err| anyhow!(err))?;
                 let service = Arc::new(
@@ -770,7 +786,30 @@ fn start_pageserver(
             None => None,
         };
 
-        (http_task, https_task)
+        let prewarm_https_task = match prewarm_https {
+            None => None,
+            Some((listener, auth)) => {
+                let router = http::routes::make_prewarm_router(router_state, auth)
+                    .build()
+                    .map_err(|err| anyhow!(err))?;
+                let service = Arc::new(
+                    http_utils::RequestServiceBuilder::new(router).map_err(|err| anyhow!(err))?,
+                );
+                let tls = tls_server_config.clone().context("private prewarm requires TLS")?;
+                let server = http_utils::server::Server::new(
+                    service,
+                    listener,
+                    Some(tokio_rustls::TlsAcceptor::from(tls)),
+                )?;
+                let cancel = CancellationToken::new();
+                let task = MGMT_REQUEST_RUNTIME.spawn(task_mgr::exit_on_panic_or_error(
+                    "private prewarm HTTPS listener",
+                    server.serve(cancel.clone()),
+                ));
+                Some(HttpsEndpointListener(CancellableTask { task, cancel }))
+            }
+        };
+        (http_task, https_task, prewarm_https_task)
     };
 
     /* BEGIN_HADRON */
@@ -836,8 +875,11 @@ fn start_pageserver(
     let page_service = page_service::spawn(
         conf,
         tenant_manager.clone(),
-        pg_auth,
-        perf_trace_dispatch,
+        page_service::ListenerAuth::Regular {
+            jwt: pg_auth,
+            tls: if conf.enable_tls_page_service_api { tls_server_config.clone() } else { None },
+        },
+        perf_trace_dispatch.clone(),
         {
             let _entered = COMPUTE_REQUEST_RUNTIME.enter(); // TcpListener::from_std requires it
             pageserver_listener
@@ -846,13 +888,25 @@ fn start_pageserver(
             tokio::net::TcpListener::from_std(pageserver_listener)
                 .context("create tokio listener")?
         },
-        if conf.enable_tls_page_service_api {
-            tls_server_config
-        } else {
-            None
-        },
         feature_resolver.clone(),
     );
+    let prewarm_page_service = match prewarm_pg {
+        None => None,
+        Some((listener, jwt)) => {
+            let _entered = COMPUTE_REQUEST_RUNTIME.enter();
+            listener.set_nonblocking(true)?;
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            let tls = tls_server_config.context("private prewarm requires TLS")?;
+            Some(page_service::spawn(
+                conf,
+                tenant_manager.clone(),
+                page_service::ListenerAuth::Prewarm { jwt, tls },
+                perf_trace_dispatch,
+                listener,
+                feature_resolver.clone(),
+            ))
+        }
+    };
 
     // Spawn a Pageserver gRPC server task. It will spawn separate tasks for each request/stream.
     // It uses a separate compute request Tokio runtime (COMPUTE_REQUEST_RUNTIME).
@@ -888,6 +942,8 @@ fn start_pageserver(
             http_endpoint_listener,
             https_endpoint_listener,
             page_service,
+            prewarm_https_endpoint,
+            prewarm_page_service,
             page_service_grpc,
             metrics_collection_task,
             consumption_metrics_tasks,

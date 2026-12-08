@@ -4132,6 +4132,28 @@ where
     }
 }
 
+fn add_prewarm_routes(router: RouterBuilder<Body, ApiError>) -> RouterBuilder<Body, ApiError> {
+    router
+        .get("/v1/dsga/prewarm/origin", |r| api_handler(r, prewarm_origin))
+        .get("/v1/dsga/prewarm/placement/:tenant_shard_id/:timeline_id", |r| api_handler(r, prewarm_placement))
+        .post("/v1/dsga/prewarm/register", |r| api_handler(r, prewarm_register))
+        .post("/v1/dsga/prewarm/observe", |r| api_handler(r, prewarm_observe))
+        .post("/v1/dsga/prewarm/finish", |r| api_handler(r, prewarm_finish))
+        .post("/v1/dsga/prewarm/cancel", |r| api_handler(r, prewarm_cancel))
+}
+
+pub fn make_prewarm_router(
+    state: Arc<State>,
+    auth: Arc<SwappableJwtAuth>,
+) -> RouterBuilder<Body, ApiError> {
+    add_prewarm_routes(endpoint::make_router())
+        .data(state)
+        .data(auth)
+        .middleware(auth_middleware(|request| {
+            Some(request.data::<Arc<SwappableJwtAuth>>().unwrap().as_ref())
+        }))
+}
+
 pub fn make_router(
     state: Arc<State>,
     launch_ts: &'static LaunchTimestamp,
@@ -4167,14 +4189,9 @@ pub fn make_router(
     if tls && auth.is_some() && state.conf.enable_tls_page_service_api
         && matches!(state.conf.pg_auth_type, postgres_backend::AuthType::NeonJWT)
         && !state.conf.dev_mode
+        && state.conf.prewarm_service.is_none()
     {
-        router = router
-            .get("/v1/dsga/prewarm/origin", |r| api_handler(r, prewarm_origin))
-            .get("/v1/dsga/prewarm/placement/:tenant_shard_id/:timeline_id", |r| api_handler(r, prewarm_placement))
-            .post("/v1/dsga/prewarm/register", |r| api_handler(r, prewarm_register))
-            .post("/v1/dsga/prewarm/observe", |r| api_handler(r, prewarm_observe))
-            .post("/v1/dsga/prewarm/finish", |r| api_handler(r, prewarm_finish))
-            .post("/v1/dsga/prewarm/cancel", |r| api_handler(r, prewarm_cancel));
+        router = add_prewarm_routes(router);
     }
     Ok(router
         .data(state)

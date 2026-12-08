@@ -90,6 +90,8 @@ pub async fn shutdown_pageserver(
     http_listener: HttpEndpointListener,
     https_listener: Option<HttpsEndpointListener>,
     page_service: page_service::Listener,
+    prewarm_https_listener: Option<HttpsEndpointListener>,
+    prewarm_page_service: Option<page_service::Listener>,
     grpc_task: Option<CancellableTask>,
     metrics_collection_task: MetricsCollectionTask,
     consumption_metrics_worker: ConsumptionMetricsTasks,
@@ -178,6 +180,14 @@ pub async fn shutdown_pageserver(
 
     // Shut down the libpq endpoint task. This prevents new connections from
     // being accepted.
+    if let Some(listener) = prewarm_https_listener {
+        timed(listener.0.shutdown(), "shutdown private prewarm HTTPS", Duration::from_secs(1)).await;
+    }
+    let prewarm_connections = timed(
+        futures::future::OptionFuture::from(prewarm_page_service.map(|listener| listener.stop_accepting())),
+        "shutdown private prewarm libpq",
+        Duration::from_secs(1),
+    ).await;
     let remaining_connections = timed(
         page_service.stop_accepting(),
         "shutdown LibpqEndpointListener",
@@ -212,6 +222,9 @@ pub async fn shutdown_pageserver(
         Duration::from_secs(1),
     )
     .await;
+    if let Some(connections) = prewarm_connections {
+        timed(connections.shutdown(), "shutdown private prewarm PageStream", Duration::from_secs(1)).await;
+    }
 
     // Best effort to persist any outstanding deletions, to avoid leaking objects
     deletion_queue.shutdown(Duration::from_secs(5)).await;
