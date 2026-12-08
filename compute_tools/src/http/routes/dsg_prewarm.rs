@@ -229,7 +229,7 @@ pub(super) async fn start_scoped(
     let Ok(provider) = ProviderCredentials::new(operation_digest, provider_endpoints, worker_credentials) else {
         return JsonResponse::error(StatusCode::BAD_REQUEST, "invalid original prewarm Worker credentials");
     };
-    let Some(ca) = std::env::var_os("NEON_DSG_PREWARM_CA_FILE").map(std::path::PathBuf::from) else {
+    let Ok(Some(ca)) = crate::http::private_prewarm::pageserver_ca() else {
         return JsonResponse::error(StatusCode::SERVICE_UNAVAILABLE, "original prewarm trust source unavailable");
     };
     if !ca.is_absolute() || !tokio::fs::metadata(&ca).await

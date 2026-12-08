@@ -2015,11 +2015,21 @@ impl ComputeNode {
         }
         let mut command = self.postgres_command()?;
         let original_stderr = self.configure_original_pg_stderr(&mut command)?;
-        let spawned = command
+        command
             .args(["-D", &self.params.pgdata])
             .args(dsg_arguments)
-            .envs(env_vars)
-            .spawn();
+            .envs(env_vars);
+        match crate::http::private_prewarm::pageserver_ca() {
+            Ok(Some(ca)) => {
+                command.env(crate::http::private_prewarm::PREWARM_PAGESTREAM_CA_ENV, ca);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                command.env_remove(crate::http::private_prewarm::PREWARM_PAGESTREAM_CA_ENV);
+                warn!(%error, "sealed PageStream trust unavailable");
+            }
+        }
+        let spawned = command.spawn();
         drop(command); // Root仍持自己的write，原NativeFinal后才释放。
         let mut pg = spawned.expect("cannot start postgres process");
         PG_PID.store(pg.id(), Ordering::SeqCst);

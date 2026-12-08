@@ -1,28 +1,84 @@
 use std::ffi::OsString;
 use std::io::Cursor;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use axum::Router;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use http_utils::tls_certs::ReloadingCertificateResolver;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
+use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+const RUNTIME_PREWARM_DIRECTORY: &str = "/neonvm/runtime";
+const RUNTIME_PREWARM_LISTENER: &str = "dsga-prewarm-listener.json";
+const RUNTIME_PREWARM_GATEWAY_CA: &str = "dsga-prewarm-gateway-ca.crt";
+const RUNTIME_PREWARM_PAGESERVER_CA: &str = "dsga-prewarm-page-ca.crt";
+const MANAGED_TLS_DIRECTORY: &str = "/run/neon/management";
+pub(crate) const PREWARM_PAGESTREAM_CA_ENV: &str = "NEON_DSG_PREWARM_CA_FILE";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimePrewarmListener {
+    protocol_version: u32,
+    port: u16,
+}
+
+fn runtime_listener(directory: &Path) -> Result<Option<RuntimePrewarmListener>> {
+    use std::io::Read;
+
+    let file = match std::fs::File::open(directory.join(RUNTIME_PREWARM_LISTENER)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("opening sealed prewarm listener settings"),
+    };
+    let mut bytes = Vec::new();
+    file.take(129).read_to_end(&mut bytes).context("reading sealed prewarm listener settings")?;
+    ensure!(bytes.len() <= 128, "sealed prewarm listener settings exceed their bound");
+    let listener: RuntimePrewarmListener = serde_json::from_slice(&bytes)
+        .context("decoding sealed prewarm listener settings")?;
+    ensure!(listener.protocol_version == 1 && listener.port >= 1024, "invalid sealed prewarm listener settings");
+    Ok(Some(listener))
+}
+
+pub(crate) fn pageserver_ca() -> Result<Option<PathBuf>> {
+    let directory = Path::new(RUNTIME_PREWARM_DIRECTORY);
+    if runtime_listener(directory)?.is_some() {
+        Ok(Some(directory.join(RUNTIME_PREWARM_PAGESERVER_CA)))
+    } else {
+        Ok(std::env::var_os(PREWARM_PAGESTREAM_CA_ENV).map(PathBuf::from))
+    }
+}
+
 struct PrivatePrewarmTLS {
     addr: SocketAddr,
     directory: Utf8PathBuf,
+    gateway_ca_path: Utf8PathBuf,
+    wait_for_managed_cert: bool,
 }
 
 impl PrivatePrewarmTLS {
+    fn from_runtime(directory: &Utf8Path) -> Result<Option<Self>> {
+        let Some(listener) = runtime_listener(directory.as_std_path())? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            addr: ([0, 0, 0, 0], listener.port).into(),
+            directory: MANAGED_TLS_DIRECTORY.into(),
+            gateway_ca_path: directory.join(RUNTIME_PREWARM_GATEWAY_CA),
+            wait_for_managed_cert: true,
+        }))
+    }
+
     fn from_config(addr: Option<OsString>, directory: Option<OsString>) -> Result<Option<Self>> {
         let (addr, directory) = match (addr, directory) {
             (None, None) => return Ok(None),
@@ -34,11 +90,16 @@ impl PrivatePrewarmTLS {
         let directory = Utf8PathBuf::from_path_buf(directory.into())
             .map_err(|_| anyhow::anyhow!("invalid private prewarm TLS directory"))?;
         ensure!(addr.port() != 0 && directory.is_absolute(), "invalid private prewarm TLS configuration");
-        Ok(Some(Self { addr, directory }))
+        Ok(Some(Self {
+            addr,
+            gateway_ca_path: directory.join("gateway-ca.crt"),
+            directory,
+            wait_for_managed_cert: false,
+        }))
     }
 
     async fn acceptor(&self) -> Result<TlsAcceptor> {
-        let gateway_ca = tokio::fs::File::open(self.directory.join("gateway-ca.crt")).await
+        let gateway_ca = tokio::fs::File::open(&self.gateway_ca_path).await
             .context("private prewarm Gateway CA unavailable")?;
         let mut ca_pem = Vec::new();
         gateway_ca.take(65537).read_to_end(&mut ca_pem).await
@@ -65,18 +126,41 @@ impl PrivatePrewarmTLS {
             .with_cert_resolver(resolver);
         Ok(TlsAcceptor::from(Arc::new(tls)))
     }
+
+    async fn await_acceptor(&self) -> Result<TlsAcceptor> {
+        let mut waiting = false;
+        loop {
+            let attempt = timeout(Duration::from_secs(8), self.acceptor()).await
+                .context("private prewarm TLS material read timed out")
+                .and_then(|result| result);
+            match attempt {
+                Ok(acceptor) => return Ok(acceptor),
+                Err(error) if !self.wait_for_managed_cert => return Err(error),
+                Err(error) => {
+                    if !waiting {
+                        tracing::warn!(%error, "waiting for the original Compute prewarm certificate");
+                        waiting = true;
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        }
+    }
 }
 
 /// Serve scoped-start after transport authentication and the original operation JWT.
 pub(super) async fn serve(router: Router) -> Result<()> {
-    let Some(config) = PrivatePrewarmTLS::from_config(
-        std::env::var_os("NEON_DSG_PREWARM_TLS_ADDR"),
-        std::env::var_os("NEON_DSG_PREWARM_TLS_DIRECTORY"),
-    )? else {
+    let config = match PrivatePrewarmTLS::from_runtime(Utf8Path::new(RUNTIME_PREWARM_DIRECTORY))? {
+        Some(config) => Some(config),
+        None => PrivatePrewarmTLS::from_config(
+            std::env::var_os("NEON_DSG_PREWARM_TLS_ADDR"),
+            std::env::var_os("NEON_DSG_PREWARM_TLS_DIRECTORY"),
+        )?,
+    };
+    let Some(config) = config else {
         return Ok(());
     };
-    let tls = timeout(Duration::from_secs(8), config.acceptor()).await
-        .context("private prewarm TLS material read timed out")??;
+    let tls = config.await_acceptor().await?;
     let listener = TcpListener::bind(config.addr).await.context("binding private Compute prewarm listener")?;
     let bound = Arc::new(Semaphore::new(64));
     loop {
@@ -139,6 +223,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn private_prewarm_tls_reads_only_typed_sealed_guest_material() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        assert!(PrivatePrewarmTLS::from_runtime(&dir).unwrap().is_none());
+        let config = dir.join(RUNTIME_PREWARM_LISTENER);
+        std::fs::write(&config, br#"{"protocol_version":1,"port":18443}"#).unwrap();
+        let valid = PrivatePrewarmTLS::from_runtime(&dir).unwrap().unwrap();
+        assert_eq!(valid.addr.port(), 18443);
+        assert_eq!(valid.directory, Utf8Path::new(MANAGED_TLS_DIRECTORY));
+        assert_eq!(valid.gateway_ca_path, dir.join(RUNTIME_PREWARM_GATEWAY_CA));
+        assert!(valid.wait_for_managed_cert);
+        for malformed in [
+            r#"{"protocol_version":1,"port":443}"#.to_owned(),
+            r#"{"protocol_version":2,"port":18443}"#.to_owned(),
+            r#"{"protocol_version":1,"port":18443,"directory":"/site/private"}"#.to_owned(),
+            " ".repeat(129),
+        ] {
+            std::fs::write(&config, malformed).unwrap();
+            assert!(PrivatePrewarmTLS::from_runtime(&dir).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn private_prewarm_tls_qualifies_gateway_identity() {
         let temp = tempfile::tempdir().unwrap();
@@ -152,7 +259,12 @@ mod tests {
         std::fs::write(dir.join("gateway-ca.crt"), gateway_ca.0.pem()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = PrivatePrewarmTLS { addr, directory: dir.clone() };
+        let config = PrivatePrewarmTLS {
+            addr,
+            directory: dir.clone(),
+            gateway_ca_path: dir.join("gateway-ca.crt"),
+            wait_for_managed_cert: false,
+        };
         let acceptor = config.acceptor().await.unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(server_ca.0.der().clone()).unwrap();
