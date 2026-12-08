@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::time::{sleep_until, Instant};
 use tokio_util::sync::CancellationToken;
 use utils::generation::Generation;
@@ -59,6 +60,33 @@ pub(crate) struct Grant {
     pub max_requests_per_second: u32,
     pub max_layer_bytes: u64,
     pub expires_at: u64,
+}
+
+impl Grant {
+    pub(crate) fn task_id(&self) -> Uuid {
+        let shard = self.binding.tenant_shard.to_string();
+        let timeline = self.binding.timeline_id.to_string();
+        let mut hash = Sha256::new();
+        hash.update(b"neon-dsga-prewarm-task-v1\x00");
+        hash.update(self.binding.operation_digest.as_bytes());
+        hash.update(self.binding.compute_origin.as_bytes());
+        hash.update(self.provider_origin.as_bytes());
+        hash.update([shard.len() as u8]);
+        hash.update(shard.as_bytes());
+        hash.update(timeline.as_bytes());
+        hash.update(self.binding.generation.to_be_bytes());
+        hash.update(self.binding.grant_sequence.to_be_bytes());
+        hash.update(self.workers.to_be_bytes());
+        hash.update(self.max_requests.to_be_bytes());
+        hash.update(self.max_requests_per_second.to_be_bytes());
+        hash.update(self.max_layer_bytes.to_be_bytes());
+        hash.update(self.expires_at.to_be_bytes());
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&hash.finalize()[..16]);
+        id[6] = (id[6] & 0x0f) | 0x80;
+        id[8] = (id[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(id)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -132,7 +160,7 @@ pub(crate) struct Registry {
 #[derive(Default)]
 struct RegistryState {
     tasks: HashMap<Uuid, Arc<Task>>,
-    highest_sequence: u64,
+    expiry_clock_floor: u64,
 }
 
 fn unix_now() -> u64 {
@@ -155,16 +183,25 @@ impl Registry {
     }
 
     pub(crate) fn register(&self, grant: Grant) -> Result<Receipt, Error> {
+        self.register_at(grant, unix_now())
+    }
+
+    fn register_at(&self, grant: Grant, now_unix: u64) -> Result<Receipt, Error> {
         self.check_origin(grant.provider_origin)?;
         let mut state = self.state.lock().unwrap();
+        // A clock rollback cannot reopen the validity window once this process
+        // has expired and collected the original receipt.
+        state.expiry_clock_floor = state.expiry_clock_floor.max(now_unix);
+        let now_unix = state.expiry_clock_floor;
         if let Some(task) = state.tasks.get(&grant.binding.task_id) {
             if task.grant != grant {
                 return Err(Error::Conflict);
             }
             return Ok(task.receipt());
         }
-        let lifetime = grant.expires_at.saturating_sub(unix_now());
+        let lifetime = grant.expires_at.saturating_sub(now_unix);
         if !grant.binding.valid()
+            || grant.binding.task_id != grant.task_id()
             || grant.workers == 0
             || grant.workers > MAX_WORKERS
             || grant.max_requests == 0
@@ -173,10 +210,8 @@ impl Registry {
         {
             return Err(Error::Invalid);
         }
-        if grant.binding.grant_sequence <= state.highest_sequence {
-            return Err(Error::Conflict);
-        }
-        let now_unix = unix_now();
+        // The original sequence is part of one task's immutable binding. Two
+        // independent Owners can register in either order on the same node.
         state.tasks.retain(|_, task| {
             task.grant.expires_at.saturating_add(RECEIPT_RETENTION) >= now_unix
                 || !matches!(task.receipt().phase, Phase::Completed | Phase::Cancelled)
@@ -203,7 +238,6 @@ impl Registry {
             }),
         });
         let receipt = task.receipt();
-        state.highest_sequence = task.grant.binding.grant_sequence;
         state.tasks.insert(task.grant.binding.task_id, task);
         Ok(receipt)
     }
@@ -525,9 +559,9 @@ mod tests {
     use super::*;
 
     fn grant(registry: &Registry, sequence: u64, workers: u16) -> Grant {
-        Grant {
+        let mut grant = Grant {
             binding: Binding {
-                task_id: Uuid::new_v4(),
+                task_id: Uuid::nil(),
                 operation_digest: "ab".repeat(32),
                 compute_origin: Uuid::new_v4(),
                 tenant_shard: TenantShardId::unsharded(TenantId::generate()),
@@ -541,7 +575,9 @@ mod tests {
             max_requests_per_second: 20,
             max_layer_bytes: 80,
             expires_at: unix_now() + 300,
-        }
+        };
+        grant.binding.task_id = grant.task_id();
+        grant
     }
 
     fn locator(grant: &Grant) -> Locator {
@@ -571,6 +607,89 @@ mod tests {
             started: 0,
             initialized: 0,
         }
+    }
+
+    #[test]
+    fn dsga_prewarm_task_identity_accepts_independent_registration_order() {
+        let registry = Registry::new();
+        let later = grant(&registry, 900, 1);
+        let early = grant(&registry, 12, 1);
+        assert_eq!(registry.register(later.clone()).unwrap().phase, Phase::Open);
+        assert_eq!(registry.register(early.clone()).unwrap().phase, Phase::Open);
+        let mut conflicted = early.clone();
+        conflicted.binding.grant_sequence = 901;
+        assert_eq!(registry.register(conflicted).err(), Some(Error::Conflict));
+        let mut expired = grant(&registry, 1, 1);
+        expired.expires_at = unix_now().saturating_sub(1);
+        expired.binding.task_id = expired.task_id();
+        assert_eq!(registry.register(expired).err(), Some(Error::Invalid));
+        let closed = registry.cancel(&locator(&early)).unwrap();
+        assert_eq!(closed.phase, Phase::Cancelled);
+        assert_eq!(registry.register(early).unwrap().phase, Phase::Cancelled);
+        assert_eq!(registry.observe(&locator(&later)).unwrap().phase, Phase::Open);
+    }
+
+    #[test]
+    fn dsga_prewarm_task_identity_rejects_revival_after_receipt_collection() {
+        let registry = Registry::new();
+        let original = grant(&registry, 9, 1);
+        registry.register(original.clone()).unwrap();
+        assert_eq!(registry.cancel(&locator(&original)).unwrap().phase, Phase::Cancelled);
+        let after_retention = original.expires_at + RECEIPT_RETENTION + 1;
+        let mut later = grant(&registry, 1, 1);
+        later.expires_at = after_retention + 300;
+        later.binding.task_id = later.task_id();
+        registry.register_at(later, after_retention).unwrap();
+        assert_eq!(registry.observe(&locator(&original)).err(), Some(Error::Unknown));
+        assert_eq!(registry.register_at(original.clone(), unix_now()).err(), Some(Error::Invalid));
+        assert_eq!(registry.register_at(original.clone(), after_retention).err(), Some(Error::Invalid));
+        let mut reused = original;
+        reused.expires_at = after_retention + 300;
+        assert_eq!(registry.register_at(reused.clone(), after_retention).err(), Some(Error::Invalid));
+        assert_eq!(Registry::new().register_at(reused, after_retention).err(), Some(Error::Origin));
+    }
+
+    #[test]
+    fn dsga_prewarm_task_identity_rejects_concurrent_conflicting_grants() {
+        let registry = Arc::new(Registry::new());
+        let grant = grant(&registry, 2, 1);
+        let mut alias = grant.clone();
+        alias.max_requests += 1;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let competing = {
+            let registry = registry.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                registry.register(alias).unwrap_err()
+            })
+        };
+        barrier.wait();
+        registry.register(grant.clone()).unwrap();
+        assert!(matches!(competing.join().unwrap(), Error::Conflict | Error::Invalid));
+        assert_eq!(registry.register(grant).unwrap().phase, Phase::Open);
+    }
+
+    #[test]
+    fn dsga_prewarm_task_identity_matches_original_management_wire() {
+        let grant = Grant {
+            binding: Binding {
+                task_id: Uuid::nil(),
+                operation_digest: "bc".repeat(32),
+                compute_origin: "a4548b83-9c31-43e8-97de-74d1c8bb2312".parse().unwrap(),
+                tenant_shard: format!("{}-0002", "da".repeat(16)).parse().unwrap(),
+                timeline_id: "ab".repeat(16).parse().unwrap(),
+                generation: 41,
+                grant_sequence: 927,
+            },
+            provider_origin: "74472c56-916d-4ea6-9dc6-bcbc39376f27".parse().unwrap(),
+            workers: 2,
+            max_requests: 120,
+            max_requests_per_second: 12,
+            max_layer_bytes: 8192,
+            expires_at: 1700000370,
+        };
+        assert_eq!(grant.task_id().to_string(), "2de31840-2569-896d-8df2-100f3b0fbcc5");
     }
 
     #[tokio::test(start_paused = true)]

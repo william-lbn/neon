@@ -874,7 +874,7 @@ async fn dsga_prewarm_original_stream_accounts_for_download_after_requester_disc
     let registry = Registry::new();
     let expires_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 300;
     let binding = Binding {
-        task_id: uuid::Uuid::new_v4(),
+        task_id: uuid::Uuid::nil(),
         operation_digest: "12".repeat(32),
         compute_origin: uuid::Uuid::new_v4(),
         tenant_shard: timeline.tenant_shard_id,
@@ -882,16 +882,19 @@ async fn dsga_prewarm_original_stream_accounts_for_download_after_requester_disc
         generation: timeline.generation.into().unwrap(),
         grant_sequence: 1,
     };
-    let locator = Locator { binding: binding.clone(), provider_origin: registry.origin() };
-    registry.register(Grant {
-        binding: binding.clone(),
+    let mut grant = Grant {
+        binding,
         provider_origin: registry.origin(),
         workers: 2,
         max_requests: 10,
         max_requests_per_second: 10,
         max_layer_bytes: layer.0.desc.file_size,
         expires_at,
-    }).unwrap();
+    };
+    grant.binding.task_id = grant.task_id();
+    let binding = grant.binding.clone();
+    let locator = Locator { binding: binding.clone(), provider_origin: registry.origin() };
+    registry.register(grant).unwrap();
     let mut worker = registry.claim(
         &WorkerClaims {
             binding: binding.clone(),

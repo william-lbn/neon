@@ -83,6 +83,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 serde_with.workspace = true
 serde.workspace = true
+sha2.workspace = true
 smallvec.workspace = true
 storage_broker.workspace = true
 strum_macros.workspace = true
