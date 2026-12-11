@@ -382,8 +382,8 @@ pub fn wait_for_postgres(pg: &mut Child, pgdata: &Path) -> Result<()> {
     loop {
         if let Ok(Some(status)) = pg.try_wait() {
             // Postgres exited, that is not what we expected, bail out earlier.
-            let code = status.code().unwrap_or(-1);
-            bail!("Postgres exited unexpectedly with code {}", code);
+            // Keep both normal exits and the Unix signal in configure diagnostics.
+            bail!("Postgres exited unexpectedly ({status})");
         }
 
         let res = rx.recv_timeout(Duration::from_millis(100));
@@ -632,4 +632,22 @@ pub fn postgres_conf_for_db(connstr: &url::Url, dbname: &str) -> Result<Config> 
     let mut conf = Config::from_str(connstr.as_str())?;
     conf.dbname(dbname);
     Ok(conf)
+}
+
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::wait_for_postgres;
+    use std::process::Command;
+
+    #[test]
+    fn postmaster_startup_preserves_exit_and_signal() -> anyhow::Result<()> {
+        let pgdata = tempfile::tempdir()?;
+        for (script, expected) in [("exit 7", "exit status: 7"), ("kill -TERM $$", "signal: 15")] {
+            let mut child = Command::new("/bin/sh").args(["-c", script]).spawn()?;
+            let failure = wait_for_postgres(&mut child, pgdata.path()).unwrap_err();
+            assert!(failure.to_string().contains(expected), "{failure:#}");
+        }
+        Ok(())
+    }
 }
