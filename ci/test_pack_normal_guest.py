@@ -54,6 +54,20 @@ class PackNormalGuestTests(unittest.TestCase):
                 self.write_inputs(**changes)
                 packer.read_inputs(self.input_path)
 
+    def test_explicit_compact_profile_requires_exact_independent_inputs(self):
+        profile = packer.COMPACT_KERNEL_PROFILE
+        with self.assertRaisesRegex(ValueError, "requires exact profile and independent ELF"):
+            self.write_inputs(physical_kernel_profile=profile)
+            packer.read_inputs(self.input_path)
+        runtime = {name: "a" * 64 for name in ("compute_ctl", "neonvmd", "dsga_resource_guard")}
+        for profile in packer.COMPACT_KERNEL_PROFILES:
+            with self.subTest(profile=profile):
+                self.write_inputs(physical_kernel_profile=profile, runtime_elf_sha256=runtime)
+                self.assertEqual(packer.read_inputs(self.input_path)["physical_kernel_profile"], profile)
+        with self.assertRaisesRegex(ValueError, "requires exact profile and independent ELF"):
+            self.write_inputs(physical_kernel_profile="ordinary", runtime_elf_sha256=runtime)
+            packer.read_inputs(self.input_path)
+
     def test_rejects_ambiguous_input_document(self):
         self.input_path.write_text(json.dumps(self.inputs)[:-1] + ', "postgres_major": 18}')
         with self.assertRaisesRegex(ValueError, "Duplicate JSON key postgres_major"):

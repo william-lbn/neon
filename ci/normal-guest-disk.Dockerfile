@@ -12,6 +12,7 @@ ARG PACKAGE_LOCK_SHA256
 ARG VM_BUILDER_SHA256
 ARG POSTGRES_MAJOR
 ARG POSTGRES_SHA256
+ARG PHYSICAL_KERNEL_PROFILE=""
 
 USER root
 COPY --from=guest-base / /rootdisk/
@@ -39,12 +40,16 @@ RUN --network=none set -eu; \
         --normal-ordinary-package-lock=/input/package-lock.json \
         --normal-ordinary-package-lock-sha256="$PACKAGE_LOCK_SHA256" \
         --normal-ordinary-input-root=/input/ordinary-sources > /out/ordinary-input-readback.json; \
-    /input/vm-builder --target-arch=linux/amd64 --system-mode=normal-split-v3 \
+    set --; \
+    if [ -n "$PHYSICAL_KERNEL_PROFILE" ]; then set -- "--normal-physical-kernel-profile=$PHYSICAL_KERNEL_PROFILE"; fi; \
+    /input/vm-builder "$@" --target-arch=linux/amd64 --system-mode=normal-split-v3 \
         --normal-manifest-root=/rootdisk --normal-build-plan=/input/build-plan.json \
         --normal-ordinary-controls-version=2 --normal-ordinary-package-lock=/input/package-lock.json \
         --normal-native-birth-version=1 --normal-native-pg-major="$POSTGRES_MAJOR" \
         --normal-native-postgres-sha256="$POSTGRES_SHA256" \
         --normal-base-image-sha="${GUEST_BASE_IMAGE##*@sha256:}"; \
+    cp -- /rootdisk/usr/share/neon-dsga/native-build.json /out/native-build.json; \
+    cp -- /rootdisk/neonvm/config/dsga-normal-system-source.json /out/dsga-normal-system-source.json; \
     truncate -s 4G /disk.raw; \
     mkfs.ext4 -q -F -L vmroot -d /rootdisk /disk.raw; \
     qemu-img convert -f raw -O qcow2 -o cluster_size=2M,lazy_refcounts=on /disk.raw /out/disk.qcow2; \
