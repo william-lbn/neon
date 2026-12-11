@@ -102,7 +102,11 @@ fn parse_protocol_selection(raw: &[u8]) -> Result<bool> {
     }
     let policy: Selection=serde_json::from_slice(raw)?;
     match policy.array_helper_protocol_version {
-        0=>Ok(false),1=>Ok(true),_=>anyhow::bail!("unsupported PG stderr protocol selection"),
+        0 => Ok(false),
+        // The HugeTLB array helper uses v2. Root still registers the
+        // original PG stderr pipe over the same registration protocol.
+        1 | 2 => Ok(true),
+        _ => anyhow::bail!("unsupported PG stderr protocol selection"),
     }
 }
 
@@ -222,7 +226,8 @@ mod tests {
         assert!(!parse_protocol_selection(br#"{}"#)?);
         assert!(!parse_protocol_selection(br#"{"array_helper_protocol_version":0}"#)?);
         assert!(parse_protocol_selection(br#"{"array_helper_protocol_version":1}"#)?);
-        for raw in [br#"{"array_helper_protocol_version":2}"#.as_slice(), br#"{"array_helper_protocol_version":null}"#, br#"{"array_helper_protocol_version":1,"array_helper_protocol_version":0}"#, br#"[]"#, br#"{"array_helper_protocol_version":"1"}"#] {
+        assert!(parse_protocol_selection(br#"{"protocol_version":2,"array_helper_protocol_version":2}"#)?);
+        for raw in [br#"{"array_helper_protocol_version":3}"#.as_slice(), br#"{"array_helper_protocol_version":null}"#, br#"{"array_helper_protocol_version":1,"array_helper_protocol_version":0}"#, br#"[]"#, br#"{"array_helper_protocol_version":"1"}"#] {
             assert!(parse_protocol_selection(raw).is_err());
         }
         Ok(())
