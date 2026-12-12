@@ -376,7 +376,7 @@ lfc_envelope_init(void)
     unsigned char digest[32];
     char hex[65];
     ResourceOwner previous_owner;
-    pg_cryptohash_ctx *ctx;
+    pg_cryptohash_ctx *volatile ctx = NULL;
     bool hashed;
     int i, j;
 
@@ -425,19 +425,26 @@ lfc_envelope_init(void)
     previous_owner = CurrentResourceOwner;
     if (previous_owner == NULL)
         CurrentResourceOwner = ResourceOwnerCreate(NULL, "LFC preload digest");
-    ctx = pg_cryptohash_create(PG_SHA256);
-    hashed = ctx != NULL && pg_cryptohash_init(ctx) == 0 &&
-        pg_cryptohash_update(ctx, (const uint8 *) wire, strlen(wire)) == 0 &&
-        pg_cryptohash_final(ctx, digest, sizeof(digest)) == 0;
-    if (ctx != NULL)
-        pg_cryptohash_free(ctx);
-    if (previous_owner == NULL)
+    PG_TRY();
     {
-        ResourceOwner temporary_owner = CurrentResourceOwner;
-
-        CurrentResourceOwner = previous_owner;
-        ResourceOwnerDelete(temporary_owner);
+        ctx = pg_cryptohash_create(PG_SHA256);
+        hashed = ctx != NULL && pg_cryptohash_init(ctx) == 0 &&
+            pg_cryptohash_update(ctx, (const uint8 *) wire, strlen(wire)) == 0 &&
+            pg_cryptohash_final(ctx, digest, sizeof(digest)) == 0;
     }
+    PG_FINALLY();
+    {
+        if (ctx != NULL)
+            pg_cryptohash_free(ctx);
+        if (previous_owner == NULL)
+        {
+            ResourceOwner temporary_owner = CurrentResourceOwner;
+
+            CurrentResourceOwner = previous_owner;
+            ResourceOwnerDelete(temporary_owner);
+        }
+    }
+    PG_END_TRY();
     if (!hashed)
         elog(FATAL, "could not authenticate original prewarm wire");
     for (i = 0; i < 32; i++)
