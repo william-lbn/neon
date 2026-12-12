@@ -354,7 +354,13 @@ _PG_init(void)
     pg_init_dsg_control();
     probe_previous_interrupts = ProcessInterruptsCallback;
     ProcessInterruptsCallback = probe_interrupts;
-    lfc_init();
+    {
+        ResourceOwner preload_owner = CurrentResourceOwner;
+
+        lfc_init();
+        if (CurrentResourceOwner != preload_owner)
+            elog(FATAL, "LFC preload changed the caller's resource owner");
+    }
 #ifdef NEON_LFC_REAL_COMMUNICATOR
     probe_comm_init();
 #endif
@@ -468,6 +474,15 @@ lfc_test_limit(PG_FUNCTION_ARGS)
         elog(ERROR, "invalid component test limit");
     lfc_change_limit_hook(limit, NULL);
     PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(lfc_test_managed_cold);
+Datum
+lfc_test_managed_cold(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_BOOL(lfc_ctl != NULL && lfc_ctl->allocation.controlled &&
+                   !LFC_ENABLED() && lfc_static_envelope.present &&
+                   lfc_static_envelope.enabled == PG_GETARG_BOOL(0));
 }
 
 PG_FUNCTION_INFO_V1(lfc_test_disabled_prewarm);

@@ -375,7 +375,9 @@ lfc_envelope_init(void)
     const char *p;
     unsigned char digest[32];
     char hex[65];
+    ResourceOwner previous_owner;
     pg_cryptohash_ctx *ctx;
+    bool hashed;
     int i, j;
 
     if (control != NULL)
@@ -415,12 +417,29 @@ lfc_envelope_init(void)
         if (!nonzero || (i < 3 && *p++ != ':') || (i == 3 && *p != '\0'))
             elog(FATAL, "invalid original prewarm source reference");
     }
+    /*
+     * OpenSSL-backed pg_cryptohash tracks its context in CurrentResourceOwner.
+     * During shared_preload_libraries the postmaster has no transaction owner.
+     * Scope the temporary owner to hashing, including the failure path.
+     */
+    previous_owner = CurrentResourceOwner;
+    if (previous_owner == NULL)
+        CurrentResourceOwner = ResourceOwnerCreate(NULL, "LFC preload digest");
     ctx = pg_cryptohash_create(PG_SHA256);
-    if (ctx == NULL || pg_cryptohash_init(ctx) < 0 ||
-        pg_cryptohash_update(ctx, (const uint8 *) wire, strlen(wire)) < 0 ||
-        pg_cryptohash_final(ctx, digest, sizeof(digest)) < 0)
+    hashed = ctx != NULL && pg_cryptohash_init(ctx) == 0 &&
+        pg_cryptohash_update(ctx, (const uint8 *) wire, strlen(wire)) == 0 &&
+        pg_cryptohash_final(ctx, digest, sizeof(digest)) == 0;
+    if (ctx != NULL)
+        pg_cryptohash_free(ctx);
+    if (previous_owner == NULL)
+    {
+        ResourceOwner temporary_owner = CurrentResourceOwner;
+
+        CurrentResourceOwner = previous_owner;
+        ResourceOwnerDelete(temporary_owner);
+    }
+    if (!hashed)
         elog(FATAL, "could not authenticate original prewarm wire");
-    pg_cryptohash_free(ctx);
     for (i = 0; i < 32; i++)
         snprintf(hex + i * 2, 3, "%02x", digest[i]);
     if (strcmp(hex, lfc_static_envelope.source[3]) != 0)
