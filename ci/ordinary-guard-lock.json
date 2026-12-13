@@ -1,0 +1,44 @@
+{
+  "17": {
+    "guard_bytes": 61920936,
+    "inputs": {
+      "base_image": "127.0.0.1:5001/neon/normal-guest-base-v17@sha256:6bfbaf5a059b8eeab50db2b06589c3dbde05f37835b5f92907cfc5ffe26d2b46",
+      "builder_sha256": "7a67a4c077569982803984541b365ccd5e4d7886ffdfa9c113379a0356f968bb",
+      "disk_tools_image": "127.0.0.1:5001/neon/neonvm-runner@sha256:5ed77bef6093b54cad04c097d7c5087c15b9aa188c031944dd3c2a372bc91c7f",
+      "guest_autoscaling_source": "822ed7149e4e19a6164bb144ebadc704355474d9",
+      "kernel_image": "127.0.0.1:5001/neon/vm-kernel-normal@sha256:0ae7b0847b376bd7b25210db6e417b2837e0849df823acfb38ead60d8f63220d",
+      "kernel_sha256": "18c9fd3a38bbe5a087b98998c856898e97ee3f0bc68681b13f0287912849e1ad",
+      "neon_source": "1b59ebb256615854b3243478ac309a5b1ce7b9a8",
+      "postgres_elf_sha256": "ccccab8d8170bc41005b09e24310f2df1a8e7f754cff16fdc076850b7eb35b63",
+      "postgres_major": 17,
+      "runtime_elf_sha256": {
+        "compute_ctl": "04fb7f6f081ea06c40ca1c16f5e244a13bcbf719c042640df4a7407d73c8229f",
+        "dsga_resource_guard": "69121c6e361f57962d343e4a4715f529c1dfec89590dd718ccd595bffbd913d9",
+        "neonvmd": "a059921e34c15e849c3199c904a88ac7bcde4f4248e010c942206e4b9831d196"
+      }
+    },
+    "lfc_sha256": "6b26aab08baa3fa63c134b0a1de800d5dc9c4e6f89a845f25c1cb7611e9cd89f",
+    "system_canonical_sha256": "a21cfe412be8b07e387cf2b7adbb2bda5b9762ef1a5963174e00c2d17cb54625"
+  },
+  "18": {
+    "guard_bytes": 61920936,
+    "inputs": {
+      "base_image": "127.0.0.1:5001/neon/normal-guest-base-v18@sha256:476ddeefede419befe2fd60eac90c2e8ddbc1e02f0363da2a0d6edadc49c766f",
+      "builder_sha256": "7a67a4c077569982803984541b365ccd5e4d7886ffdfa9c113379a0356f968bb",
+      "disk_tools_image": "127.0.0.1:5001/neon/neonvm-runner@sha256:5ed77bef6093b54cad04c097d7c5087c15b9aa188c031944dd3c2a372bc91c7f",
+      "guest_autoscaling_source": "822ed7149e4e19a6164bb144ebadc704355474d9",
+      "kernel_image": "127.0.0.1:5001/neon/vm-kernel-normal@sha256:0ae7b0847b376bd7b25210db6e417b2837e0849df823acfb38ead60d8f63220d",
+      "kernel_sha256": "18c9fd3a38bbe5a087b98998c856898e97ee3f0bc68681b13f0287912849e1ad",
+      "neon_source": "1b59ebb256615854b3243478ac309a5b1ce7b9a8",
+      "postgres_elf_sha256": "80485c746278584f5dd98de00b64bd1938097a9450e141463d67000633fa27f4",
+      "postgres_major": 18,
+      "runtime_elf_sha256": {
+        "compute_ctl": "04fb7f6f081ea06c40ca1c16f5e244a13bcbf719c042640df4a7407d73c8229f",
+        "dsga_resource_guard": "69121c6e361f57962d343e4a4715f529c1dfec89590dd718ccd595bffbd913d9",
+        "neonvmd": "a059921e34c15e849c3199c904a88ac7bcde4f4248e010c942206e4b9831d196"
+      }
+    },
+    "lfc_sha256": "1e565be90898dbbef8ca02e4be38b3ac0eead8ecd1acf83287d5160158da69a8",
+    "system_canonical_sha256": "27674fd4bf1ddc327d8839232f6e4df23488da5e306fcdb1ad1e3719452417b5"
+  }
+}

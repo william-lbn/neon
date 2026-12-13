@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 import dsga_release
+import ordinary_guard
 import release
 
 
@@ -46,7 +47,7 @@ def read_inputs(path):
     files = ("builder_sha256", "kernel_sha256", "postgres_elf_sha256")
     sources = ("neon_source", "guest_autoscaling_source")
     required = {*images, *files, *sources, "postgres_major"}
-    if (not isinstance(value, dict) or not required <= value.keys() <= required | {"runtime_elf_sha256"}
+    if (not isinstance(value, dict) or not required <= value.keys() <= required | {"runtime_elf_sha256", "ordinary_guard"}
             or type(value["postgres_major"]) is not int or value["postgres_major"] not in (17, 18)):
         raise ValueError("Invalid normal Guest assembly inputs")
     for field in images:
@@ -62,6 +63,8 @@ def read_inputs(path):
         if (not isinstance(runtime, dict) or set(runtime) != {"compute_ctl", "neonvmd", "dsga_resource_guard"}
                 or not all(pinned_sha(item, release.SHA256) for item in runtime.values())):
             raise ValueError("Normal Guest runtime executables must each be independently pinned")
+    if "ordinary_guard" in value:
+        ordinary_guard.validate(value, pinned_sha, release.SHA, release.SHA256)
     return value
 
 
@@ -204,7 +207,12 @@ def pack(args):
     autoscaling = args.autoscaling_source.resolve(strict=True)
     readback = autoscaling / "ci/distribution.py"
     actual = subprocess.check_output(["git", "-C", str(autoscaling), "rev-parse", "HEAD"], text=True).strip()
-    if actual != lock["autoscaling_commit"]:
+    # Only the exact ordinary parent uses its original independent reader.
+    replacement = inputs.get("ordinary_guard")
+    if replacement is not None and release.DSGA_VERSION.fullmatch(tag):
+        raise ValueError("Ordinary Guard replacements require an internal candidate tag")
+    expected_reader = inputs["guest_autoscaling_source"] if replacement is not None else lock["autoscaling_commit"]
+    if actual != expected_reader:
         raise ValueError("Independent Guest readback must use the locked Autoscaling source")
     subprocess.run(["git", "-C", str(autoscaling), "diff", "--quiet", actual, "--",
                     "ci/distribution.py", "ci/distribution.json"], check=True)
@@ -229,6 +237,8 @@ def pack(args):
         candidate.mkdir()
         context = scratch / "input"
         context.mkdir()
+        guard_args = ordinary_guard.stage(context, inputs, args.ordinary_guard,
+                                          args.ordinary_guard_build_receipt, read_json, file_sha)
         shutil.copyfile(plan, context / "build-plan.json")
         shutil.copyfile(ordinary, context / "package-lock.json")
         staged_builder = context / "vm-builder"
@@ -253,7 +263,7 @@ def pack(args):
             "GUEST_BASE_IMAGE": inputs["base_image"], "DISK_TOOLS_IMAGE": inputs["disk_tools_image"],
             "BUILD_PLAN_SHA256": pinned["build_plan_sha256"], "PACKAGE_LOCK_SHA256": pinned["ordinary_package_lock_sha256"],
             "VM_BUILDER_SHA256": inputs["builder_sha256"], "POSTGRES_MAJOR": str(major),
-            "POSTGRES_SHA256": inputs["postgres_elf_sha256"],
+            "POSTGRES_SHA256": inputs["postgres_elf_sha256"], **guard_args,
         }, ("--target", "disk"))
         generated = disk / "ordinary-input-readback.json"
         if read_json(generated.read_bytes()) != read_json(receipt):
@@ -286,6 +296,21 @@ def pack(args):
             "--output", str(candidate / "normal-readback.json"),
         ], check=True, cwd=scratch, env={**os.environ, "TMPDIR": str(scratch)})
         receipt = assembly_receipt(candidate, args.tag, inputs, pinned, postgres_source, packaging_source, disk_sha, execution)
+        if replacement is not None:
+            # 保留配置绑定需要的原字节，校验依据是独立挂载后的实际根盘回执。
+            for name, key in (("native-build.json", "native_birth_manifest_sha256"),
+                              ("dsga-normal-system-source.json", "system_manifest_sha256")):
+                original = disk / name
+                if not original.is_file() or original.is_symlink():
+                    raise ValueError(f"Missing original Guest binding material: {name}")
+                staged = candidate / name
+                shutil.copyfile(original, staged)
+                if file_sha(staged) != receipt[key]:
+                    raise ValueError(f"Guest binding material differs from independent root readback: {name}")
+            system = read_json((candidate / "dsga-normal-system-source.json").read_bytes())
+            ordinary_guard.verify_system(system, inputs, (context / "ordinary-guard").stat().st_size)
+            receipt["ordinary_guard"] = replacement
+            receipt["lfc_sha256"] = guard_args["LFC_SHA256"]
         (candidate / "assembly-receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
         candidate.rename(output)
 
@@ -295,6 +320,8 @@ def main():
     for name in ("inputs", "vm-builder", "ordinary-source-root", "autoscaling-source", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--buildx-builder", required=True)
+    parser.add_argument("--ordinary-guard", type=Path)
+    parser.add_argument("--ordinary-guard-build-receipt", type=Path)
     parser.add_argument("--tag", required=True)
     pack(parser.parse_args())
 

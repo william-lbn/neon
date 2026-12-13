@@ -12,6 +12,9 @@ ARG PACKAGE_LOCK_SHA256
 ARG VM_BUILDER_SHA256
 ARG POSTGRES_MAJOR
 ARG POSTGRES_SHA256
+ARG ORDINARY_GUARD_SHA256=""
+ARG BASE_GUARD_SHA256=""
+ARG LFC_SHA256=""
 
 USER root
 COPY --from=guest-base / /rootdisk/
@@ -19,7 +22,7 @@ COPY --chmod=0555 vm-builder /input/vm-builder
 COPY build-plan.json package-lock.json /input/
 COPY ordinary-sources/ /input/ordinary-sources/
 
-RUN --network=none set -eu; \
+RUN --network=none --mount=type=bind,source=.,target=/guest-build-input,readonly set -eu; \
     for ref in "$GUEST_BASE_IMAGE" "$DISK_TOOLS_IMAGE"; do \
         printf '%s\n' "$ref" | grep -Eq '^[^[:space:]@]+@sha256:[a-f0-9]{64}$'; \
     done; \
@@ -35,6 +38,24 @@ RUN --network=none set -eu; \
         exit 1; \
     fi; \
     mkdir /out; \
+    if [ -n "$ORDINARY_GUARD_SHA256$BASE_GUARD_SHA256$LFC_SHA256" ]; then \
+        for digest in "$ORDINARY_GUARD_SHA256" "$BASE_GUARD_SHA256" "$LFC_SHA256"; do \
+            printf '%s\n' "$digest" | grep -Eq '^[0-9a-f]{64}$'; \
+        done; \
+        test "$ORDINARY_GUARD_SHA256" != "$BASE_GUARD_SHA256"; \
+        src=/guest-build-input/ordinary-guard; \
+        dst=/rootdisk/neonvm/bin/dsga-resource-guard; \
+        lfc=/rootdisk/usr/local/lib/neon.so; \
+        for file in "$src" "$dst" "$lfc"; do \
+            test -f "$file"; test "$(readlink -f "$file")" = "$file"; \
+        done; \
+        test "$(stat -c '%u:%g:%a' "$dst")" = 0:0:4755; \
+        printf '%s  %s\n' "$LFC_SHA256" "$lfc" "$BASE_GUARD_SHA256" "$dst" \
+            "$ORDINARY_GUARD_SHA256" "$src" | sha256sum -c -; \
+        install -m 4755 -o 0 -g 0 -- "$src" "$dst"; \
+        test "$(stat -c '%u:%g:%a' "$dst")" = 0:0:4755; \
+        printf '%s  %s\n' "$ORDINARY_GUARD_SHA256" "$dst" | sha256sum -c -; \
+    fi; \
     /input/vm-builder --system-mode=normal-split-v3 --normal-ordinary-controls-version=2 \
         --normal-ordinary-package-lock=/input/package-lock.json \
         --normal-ordinary-package-lock-sha256="$PACKAGE_LOCK_SHA256" \
@@ -45,6 +66,11 @@ RUN --network=none set -eu; \
         --normal-native-birth-version=1 --normal-native-pg-major="$POSTGRES_MAJOR" \
         --normal-native-postgres-sha256="$POSTGRES_SHA256" \
         --normal-base-image-sha="${GUEST_BASE_IMAGE##*@sha256:}"; \
+    if [ -n "$ORDINARY_GUARD_SHA256" ]; then \
+        printf '%s  %s\n' "$LFC_SHA256" "$lfc" "$ORDINARY_GUARD_SHA256" "$dst" | sha256sum -c -; \
+        cp -- /rootdisk/usr/share/neon-dsga/native-build.json /out/native-build.json; \
+        cp -- /rootdisk/neonvm/config/dsga-normal-system-source.json /out/dsga-normal-system-source.json; \
+    fi; \
     truncate -s 4G /disk.raw; \
     mkfs.ext4 -q -F -L vmroot -d /rootdisk /disk.raw; \
     qemu-img convert -f raw -O qcow2 -o cluster_size=2M,lazy_refcounts=on /disk.raw /out/disk.qcow2; \
