@@ -11,6 +11,30 @@ CLOCK = "/neonvm/config/chrony.conf"
 PROFILE = "neon-linux-6.12.26-dsga-normal-split-metadata-v1"
 
 
+BROKER = "/neonvm/config/dsga-normal-role-broker.json"
+
+
+def broker_bytes(elf):
+    """Match NormalSystemRoleBrokerDeclarationV3JSON, including Go struct field order."""
+    def encode(value):
+        return json.dumps(value, separators=(",", ":")).encode()
+
+    return encode({
+        "kernel_preparation_mode": "initial8-kernel-prep-userns-v2",
+        "resource_authority_mode": "broker-owned-same-guard-v1",
+        "protocol_version": 3,
+        "scope": "fixed-system-role-broker-declaration-v3",
+        "executable_path": GUARD,
+        "executable_sha256": elf,
+        "argv_sha256": hashlib.sha256(encode([GUARD, "system-role-broker"])).hexdigest(),
+        "environment_sha256": hashlib.sha256(encode(["PATH=/neonvm/bin"])).hexdigest(),
+        "namespace_protocol_version": 1,
+        "gate_protocol_version": 1,
+        "lifetime": "initial-root-to-pid1-after-durable-release",
+        "compute_build_plan_sha256": "562887e138657ce35200d2d7fc2fc362bc9fd328bd9d58a75aad5e3e2e1614cd",
+    })
+
+
 def validate(inputs, pinned, sha, sha256):
     lock = LOCK[str(inputs["postgres_major"])]
     base = lock["inputs"]
@@ -58,7 +82,7 @@ def stage(context, inputs, source, receipt, read_json, file_sha):
 
 
 def verify_system(system, inputs, size):
-    """Restore just the original Guard fields before comparing the entire System3 document."""
+    """Restore the Guard and its fixed broker binding before comparing the entire System3 document."""
     lock = LOCK[str(inputs["postgres_major"])]
     if system["kernel"]["profile_id"] != PROFILE:
         raise ValueError("Expected ordinary metadata kernel")
@@ -68,6 +92,12 @@ def verify_system(system, inputs, size):
             or clock["sha256"] != "6fb61adcfb9123338e0a4fc3c0d604a491dc2d310a1e4134f017c8faf7388f59"):
         raise ValueError("Ordinary Guard or managed clock drift")
     original = dict(guard, bytes=lock["guard_bytes"], sha256=inputs["ordinary_guard"]["base_elf_sha256"])
-    restored = dict(system, files=[original if f is guard else f for f in system["files"]])
+    broker, = [item for item in system["files"] if item["path"] == BROKER]
+    expected = broker_bytes(guard["sha256"])
+    if broker["bytes"] != len(expected) or broker["sha256"] != hashlib.sha256(expected).hexdigest():
+        raise ValueError("Role broker declaration does not bind the new Guard")
+    old = hashlib.sha256(broker_bytes(original["sha256"])).hexdigest()
+    replacements = {GUARD: original, BROKER: dict(broker, sha256=old)}
+    restored = dict(system, files=[replacements.get(f["path"], f) for f in system["files"]])
     if hashlib.sha256(json.dumps(restored, sort_keys=True).encode()).hexdigest() != lock["system_canonical_sha256"]:
         raise ValueError("Unexpected System3 change outside the ordinary Guard")

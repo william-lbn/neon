@@ -92,11 +92,16 @@ class OrdinaryGuardTests(unittest.TestCase):
                   "files": [{"path": ordinary.GUARD, "sha256": self.inputs["ordinary_guard"]["base_elf_sha256"],
                              "bytes": ordinary.LOCK["17"]["guard_bytes"]},
                             {"path": ordinary.CLOCK, "sha256": "6fb61adcfb9123338e0a4fc3c0d604a491dc2d310a1e4134f017c8faf7388f59"}]}
+        old = "a8d67e06d682b723ff6346918a1b5935f6d8e62454482f0a0a47e3ad38b01470"
+        system["files"].append({"path": ordinary.BROKER, "bytes": 702, "sha256": old})
         digest = sha256(json.dumps(system, sort_keys=True).encode()).hexdigest()
         with patch.dict(ordinary.LOCK["17"], system_canonical_sha256=digest):
             with self.assertRaises(ValueError):
                 ordinary.verify_system(system, self.inputs, 9)
             system["files"][0].update(sha256=pack.file_sha(self.elf), bytes=9)
+            with self.assertRaisesRegex(ValueError, "Role broker"):
+                ordinary.verify_system(system, self.inputs, 9)
+            system["files"][2]["sha256"] = sha256(ordinary.broker_bytes(pack.file_sha(self.elf))).hexdigest()
             ordinary.verify_system(system, self.inputs, 9)
             for change in ({"kernel": {"profile_id": "huge"}}, {"extra": True},
                            {"files": system["files"] * 2},
@@ -130,3 +135,9 @@ class OrdinaryGuardTests(unittest.TestCase):
         subprocess.run(["/bin/sh", "-eu", "-c", script], env=env, capture_output=True, check=True)
         self.assertEqual(target.read_bytes(), b"new")
         self.assertEqual(target.stat().st_mode & 0o7777, 0o4755)
+
+
+    def test_broker_declaration_keeps_fixed_authority_and_build_plan(self):
+        digest = "c7cf59f2163c60df4365b2e4e0ecaa676017e112bc4a3a783b737ad0485f968d"
+        self.assertEqual(sha256(ordinary.broker_bytes(digest)).hexdigest(),
+                         "e8b488829177291d8250859f94561f6db9728b207c9b61d6ed82159858df725e")
