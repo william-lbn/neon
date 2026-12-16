@@ -501,7 +501,8 @@ async fn native_go_dsm_state_keeps_payload_budget_and_original_pending() -> Resu
 #[tokio::test]
 #[ignore = "strict gate requires exact PG, Neon1.15 and precompiled Go budget race binary"]
 async fn native_go_quiesce_consumes_real_close_and_keeps_retained_costs() -> Result<()> {
-    let binary = std::env::var("NEON_TEST_DSG_GO_BIN")?;
+    // 该用例属于 budget。compute 的测试程序无法列出或运行它。
+    let binary = std::env::var("NEON_TEST_DSG_GO_BUDGET_BIN")?;
     let signer = Signer::new();
     let (mut cluster, _, app) = support::native_dsm(&signer).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

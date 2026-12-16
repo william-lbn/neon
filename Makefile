@@ -143,6 +143,11 @@ neon-pg-ext-%: postgres-install-% cargo-target-dir
 # Rust build.
 .PHONY: walproposer-lib
 walproposer-lib: neon-pg-ext-v17
+
+# CI already has a source-verified v17 installation. Share the exact archive
+# recipe, including the platform-specific removal of unwanted PG objects.
+.PHONY: walproposer-lib-ci
+walproposer-lib walproposer-lib-ci:
 	+@echo "Compiling walproposer-lib"
 	mkdir -p $(BUILD_DIR)/walproposer-lib
 	$(MAKE) PG_CONFIG=$(POSTGRES_INSTALL_DIR)/v17/bin/pg_config COPT='$(COPT)' \

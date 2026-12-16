@@ -58,7 +58,7 @@ async fn native_initialization_observes_original_boot_roles_and_loaded_policy() 
         "kty":"OKP","crv":"Ed25519","alg":"EdDSA","use":"sig","kid":"init-native",
         "x":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pair.public_key().as_ref())
     }]}))?;
-    let mut pg = cluster::Cluster::new()?;
+    let pg = cluster::Cluster::new()?;
     let old = pg.connect().await?;
     old.batch_execute("CREATE ROLE cloud_admin SUPERUSER LOGIN; CREATE ROLE neon_superuser NOLOGIN IN ROLE pg_read_all_data,pg_write_all_data;").await?;
     let mut spec = fixture();
@@ -83,10 +83,12 @@ async fn native_initialization_observes_original_boot_roles_and_loaded_policy() 
     ensure!(stopped.status.success(), "owned original PG did not stop");
     drop(old);
     let starting = n.clone();
-    let _postgres = tokio::task::spawn_blocking(move || starting.start_postgres(None)).await??;
-    let bin = pg.bin.clone();
-    let data = pg.data.clone();
-    scopeguard::defer! { let _=std::process::Command::new(bin.join("pg_ctl")).args(["-D",data.to_str().unwrap(),"-w","-m","fast","stop"]).output(); }
+    let (pg, mut postmaster) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let handle = starting.start_hba_fixture(&pg)?;
+        let guard = scopeguard::guard(handle, |child| child.abort_hba_fixture());
+        Ok((pg, guard))
+    })
+    .await??;
     let config = n.get_tokio_conn_conf(None);
     let admin = sql_config(&config).await?;
     crate::dsg_roles::apply(&admin, &spec, "neon_superuser").await?;
@@ -195,8 +197,11 @@ async fn native_initialization_observes_original_boot_roles_and_loaded_policy() 
     fs::write(pg.data.join(HBA), policy_before)?;
     n.dsg_initialization().await?;
     // 真实Postmaster重启改变boot；长期SDK连接必须拒绝拼接旧初始化回执。
-    pg.restart()?;
+    let mut pg = postmaster.finish_hba_fixture(pg).await?;
+    drop(scopeguard::ScopeGuard::into_inner(postmaster));
+    pg.start()?;
     assert!(n.dsg_initialization().await.is_err());
+    pg.stop()?;
     pg.passed = true;
     Ok(())
 }
@@ -485,7 +490,7 @@ async fn denied(config: &Config, code: &str) -> Result<()> {
 #[tokio::test]
 #[ignore = "requires exact PG17 and installed full Neon/test libraries"]
 async fn native_hba_peer_hold_scram_jwt_reload_proof_and_startup_overrides() -> Result<()> {
-    let mut pg = cluster::Cluster::new()?;
+    let pg = cluster::Cluster::new()?;
     let old = pg.connect().await?;
     old.batch_execute("SET password_encryption='scram-sha-256'; CREATE ROLE cloud_admin SUPERUSER LOGIN; CREATE ROLE neon_superuser NOLOGIN IN ROLE pg_read_all_data,pg_write_all_data; CREATE ROLE seed LOGIN PASSWORD 'Hba-fixture-only-2026';").await?;
     let verifier: Option<String> = old
@@ -522,8 +527,8 @@ async fn native_hba_peer_hold_scram_jwt_reload_proof_and_startup_overrides() -> 
     });
     let node = node(spec.clone(), &pg.data, Some(&pg.bin));
     let config = node.get_tokio_conn_conf(None);
-    // 先生成hold。备份/auto.conf故意放旧trust和外部socket；真正调用生产
-    // start_postgres验证-c覆盖，而不是只断言生成字符串包含预期项。
+    // 先生成 hold。备份内故意放旧策略和外部 socket，使用同源真实 PG
+    // 和生产命令行参数验证 -c 覆盖。Linux 上另验生产入口拒绝临时路径。
     prepare(&pg.data, 55432, &spec, false)?;
     fs::write(
         pg.data.join("poison_hba"),
@@ -549,12 +554,12 @@ async fn native_hba_peer_hold_scram_jwt_reload_proof_and_startup_overrides() -> 
     );
     drop(old);
     let starting = node.clone();
-    let _handle = tokio::task::spawn_blocking(move || starting.start_postgres(None)).await??;
-    let bin = pg.bin.clone();
-    let data = pg.data.clone();
-    scopeguard::defer! {
-        let _ = std::process::Command::new(bin.join("pg_ctl")).args(["-D",data.to_str().unwrap(),"-w","-m","fast","stop"]).output();
-    }
+    let (pg, mut postmaster) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let handle = starting.start_hba_fixture(&pg)?;
+        let guard = scopeguard::guard(handle, |child| child.abort_hba_fixture());
+        Ok((pg, guard))
+    })
+    .await??;
     let admin = sql_config(&config).await?;
     // Linux LFC消费的是URI而非Config；在Mac真实PG上验证同一URI的peer登录
     // 与GUC options，防止form的+编码令监控路径只在Linux启动后才暴露错误。
@@ -580,29 +585,157 @@ async fn native_hba_peer_hold_scram_jwt_reload_proof_and_startup_overrides() -> 
             .await?
             .get::<_, bool>(0)
     );
+    // 仅操作本次独立夹具。先从私有管理会话核对实际 PG，再以同一 boot 的
+    // 原生快照核对 SQL 准入、连接门请求和 Postmaster 的实际确认。
+    async fn gate(admin: &Client, boot: i64, revision: i64, open: bool) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if revision != 0 {
+                let applied = admin
+                    .query_one(
+                        "SELECT public.hba_admit($1,$2,1::bigint,$3)",
+                        &[&boot, &revision, &open],
+                    )
+                    .await?;
+                ensure!(applied.get::<_, bool>(0), "fixture admission not applied");
+            }
+            let serial = revision + 1;
+            let identity = (boot as u64).to_string();
+            loop {
+                let row = admin.query_one("SELECT public.hba_snapshot()", &[]).await?;
+                let state: serde_json::Value = serde_json::from_str(row.get(0))?;
+                ensure!(
+                    state["pg_boot_id"].as_str() == Some(identity.as_str())
+                        && state["enabled"].as_bool() == Some(true)
+                        && state["private_management_ready"].as_bool() == Some(true)
+                        && state["admission_open"].as_bool() == Some(open)
+                        && state["requested_serial"].as_i64() == Some(serial)
+                        && state["requested_open"].as_bool() == Some(open),
+                    "private PG gate request or boot differs"
+                );
+                if state["acknowledged"].as_bool() == Some(true) {
+                    ensure!(
+                        state["applied_serial"].as_i64() == Some(serial)
+                            && state["applied_open"].as_bool() == Some(open)
+                            && state["public_connections_blocked"].as_bool() == Some(!open),
+                        "postmaster gate acknowledgment differs"
+                    );
+                    return Ok::<(), anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?
+    }
+
+    // 连接门在 fork 和读取启动包前关闭连接。必须先成功连到回环监听，
+    // 再见到无任何响应字节的 EOF 或复位。拒绝连接、超时和其他错误均不算。
+    async fn closed_before_startup() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let socket =
+                tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, 55432)).await?;
+            loop {
+                socket.readable().await?;
+                match socket.try_read(&mut [0u8; 1]) {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => bail!("closed gate unexpectedly sent a protocol response"),
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                        return Ok(());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        })
+        .await?
+    }
+
+    let boot = tokio::time::timeout(Duration::from_secs(5), async {
+        let row = admin
+            .query_one(
+                "SELECT current_setting('data_directory'),
+                 current_setting('listen_addresses')='127.0.0.1'
+                 AND current_setting('port')='55432'
+                 AND current_setting('server_version_num')::int/10000=17
+                 AND current_setting('dynamic_shared_buffers_require_admission')='on'
+                 AND current_setting('dynamic_shared_buffers_require_connection_gate')='on'
+                 AND inet_server_addr() IS NULL",
+                &[],
+            )
+            .await?;
+        ensure!(
+            Path::new(row.get::<_, &str>(0)) == pg.data && row.get::<_, bool>(1),
+            "the private socket does not own the expected test cluster"
+        );
+        admin
+            .batch_execute(
+                "CREATE FUNCTION public.hba_boot() RETURNS bigint AS '$libdir/test_dsg_region','test_dsg_boot_id' LANGUAGE C;
+                 CREATE FUNCTION public.hba_admit(bigint,bigint,bigint,bool) RETURNS bool AS '$libdir/test_dsg_region','test_dsg_admission' LANGUAGE C STRICT;
+                 CREATE FUNCTION public.hba_snapshot() RETURNS text AS '$libdir/test_dsg_region','test_dsg_connection_snapshot' LANGUAGE C;
+                 REVOKE ALL ON FUNCTION public.hba_boot(), public.hba_admit(bigint,bigint,bigint,bool), public.hba_snapshot() FROM PUBLIC;",
+            )
+            .await?;
+        let row = admin.query_one("SELECT public.hba_boot()", &[]).await?;
+        Ok::<i64, anyhow::Error>(row.get(0))
+    })
+    .await??;
+    ensure!(boot != 0, "missing PG boot identity");
+    gate(&admin, boot, 0, false).await?;
+    closed_before_startup().await?;
+
+    // 只为本夹具打开连接门。HBA 仍处于 hold，两个拒绝都必须来自实际认证。
+    gate(&admin, boot, 1, true).await?;
     let mut tcp = Config::new();
     tcp.host("127.0.0.1")
         .port(55432)
         .user("cloud_admin")
         .dbname("postgres");
-    denied(&tcp, "28000").await?;
+    tokio::time::timeout(Duration::from_secs(5), denied(&tcp, "28000")).await??;
     tcp.user("dsg_app").password("Hba-fixture-only-2026");
-    denied(&tcp, "28000").await?; // 未核验角色前HBA仍hold。
+    tokio::time::timeout(Duration::from_secs(5), denied(&tcp, "28000")).await??;
     crate::dsg_roles::apply(&admin, &spec, "neon_superuser").await?;
     let publish = node.clone();
     let source = spec.clone();
     tokio::task::spawn_blocking(move || publish.refresh_dsg_hba(&source, true)).await??;
     let app = sql_config(&tcp).await?;
-    // HBA已开放但PG预算准入仍关闭；不能把认证成功冒充预算完成。
+    // 以管理端实际可见的后端 PID 和源端口交叉确认 TCP 登录落在同一私有 PG。
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let peer = app
+            .query_one(
+                "SELECT pg_backend_pid(), inet_client_port(),
+                 inet_server_port()=55432 AND inet_server_addr()='127.0.0.1'::inet",
+                &[],
+            )
+            .await?;
+        ensure!(peer.get::<_, bool>(2), "business endpoint differs");
+        let pid: i32 = peer.get(0);
+        let port: i32 = peer.get(1);
+        let found = admin
+            .query_one(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_stat_activity
+                 WHERE pid=$1 AND client_port=$2 AND client_addr='127.0.0.1'::inet
+                 AND usename='dsg_app' AND datname='postgres')",
+                &[&pid, &port],
+            )
+            .await?;
+        ensure!(
+            found.get::<_, bool>(0),
+            "business session is not on the original PG"
+        );
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    // 重新关门只拒绝新连接。原业务连接仍在，实际 SQL 必须单独收到 55000。
+    gate(&admin, boot, 2, false).await?;
+    closed_before_startup().await?;
     assert_eq!(
-        app.query_one("SELECT 1", &[])
-            .await
+        tokio::time::timeout(Duration::from_secs(5), app.query_one("SELECT 1", &[]))
+            .await?
             .unwrap_err()
             .code()
             .map(|c| c.code()),
         Some("55000")
     );
-    admin.batch_execute("CREATE FUNCTION public.hba_boot() RETURNS bigint AS '$libdir/test_dsg_region','test_dsg_boot_id' LANGUAGE C; CREATE FUNCTION public.hba_admit(bigint,bigint,bigint,bool) RETURNS bool AS '$libdir/test_dsg_region','test_dsg_admission' LANGUAGE C STRICT; SELECT public.hba_admit(public.hba_boot(),1,1,true)").await?;
+    gate(&admin, boot, 3, true).await?;
     assert_eq!(
         app.query_one("SELECT current_user::text", &[])
             .await?
@@ -700,6 +833,8 @@ async fn native_hba_peer_hold_scram_jwt_reload_proof_and_startup_overrides() -> 
     reload_and_verify(&config, &held).await?;
     denied(&tcp, "28000").await?;
     assert_eq!(app.query_one("SELECT 1", &[]).await?.get::<_, i32>(0), 1); // HBA不撤销既有业务连接；完整quiesce另验。
+    let mut pg = postmaster.finish_hba_fixture(pg).await?;
+    drop(scopeguard::ScopeGuard::into_inner(postmaster));
     pg.passed = true;
     Ok(())
 }

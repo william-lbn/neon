@@ -9,6 +9,7 @@ import re
 import subprocess
 
 import compute
+import normal_release
 import release
 import slo_acceptance
 
@@ -92,11 +93,12 @@ def prepare(arch):
     print(f"Pinned candidate {version}; PostgreSQL profiles: {lock['postgres_profiles']}")
 
 
-def finalize_assets(directory, tag, source_commit):
+def finalize_assets(directory, tag, source_commit, *, expected_normal_guest, guest_evidence_root):
     """只在 images、同 run 原生门禁和 Helm 包都完成后形成一次原子 Release 提交。"""
     verify_attempt(tag, "amd64")
     path = Path(directory)
-    manifest = json.loads((path / "distribution-manifest.json").read_text())
+    raw_manifest = (path / "distribution-manifest.json").read_bytes()
+    manifest = json.loads(raw_manifest.decode("utf-8"), object_pairs_hook=normal_release.unique_object)
     if manifest.get("neon_commit") != source_commit or manifest.get("version") != tag:
         raise ValueError("Release assets do not match the exact source/version")
     validated = release.make_manifest(manifest["images"], release.LOCK, tag, "amd64", source_commit, source_commit,
@@ -107,7 +109,8 @@ def finalize_assets(directory, tag, source_commit):
     for key in fields:
         if manifest.get(key) != validated.get(key):
             raise ValueError(f"Release asset contract differs: {key}")
-    raw_manifest = (path / "distribution-manifest.json").read_bytes()
+    # 发布前重新读本轮 CI 原文件。不得从 Helm 返回的模式反推调用者意图。
+    normal_release.verify_guest_intent(validated, expected_normal_guest, guest_evidence_root)
     manifest_hash = hashlib.sha256(raw_manifest).hexdigest()
     receipt = json.loads((path / "helm-package-receipt.json").read_text())
     control_commit = release.LOCK["control_plane"]["commit"]
@@ -188,6 +191,8 @@ def main():
     assets.add_argument("--directory", required=True)
     assets.add_argument("--tag", required=True)
     assets.add_argument("--source-commit", required=True)
+    assets.add_argument("--expected-normal-guest", choices=["true", "false"], required=True)
+    assets.add_argument("--guest-evidence-root", type=Path, required=True)
     slo = sub.add_parser("verify-slo", help="Check a calibrated acceptance policy against measurements and their distribution manifest")
     slo.add_argument("--policy", required=True)
     slo.add_argument("--evidence", required=True)
@@ -204,7 +209,9 @@ def main():
             parser.error(str(exc))
         print(json.dumps(report, sort_keys=True))
     else:
-        finalize_assets(args.directory, args.tag, args.source_commit)
+        finalize_assets(args.directory, args.tag, args.source_commit,
+                        expected_normal_guest=args.expected_normal_guest == "true",
+                        guest_evidence_root=args.guest_evidence_root)
 
 
 if __name__ == "__main__":

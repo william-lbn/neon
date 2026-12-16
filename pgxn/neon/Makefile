@@ -136,3 +136,16 @@ pgindent:
 PG_CONFIG = pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+# Release builds may omit generated dependencies. Recompile both forms.
+walproposer.o walproposer.bc: $(srcdir)/walproposer_sync.h
+
+# Explicit native check. Use the same PGXS, headers and flags as this build.
+.PHONY: check-walproposer-sync
+check-walproposer-sync:
+	@set -eu; \
+	dir=$$(mktemp -d ./walproposer-check.XXXXXXXX); \
+	trap 'rm -f "$$dir/check"; rmdir "$$dir"' EXIT; \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(srcdir) \
+		$(srcdir)/tests/walproposer_sync.c -o "$$dir/check"; \
+	"$$dir/check"

@@ -17,6 +17,9 @@ on:
       distribution_artifact:
         type: string
         required: true
+      normal_guest:
+        type: boolean
+        required: true
     secrets:
       DOCKERHUB_USERNAME:
         required: true
@@ -53,6 +56,11 @@ jobs:
           pattern: images-*-attempt${{ github.run_attempt }}
           path: artifacts/images
       - uses: actions/download-artifact@cc203385981b70ca67e1cc392babf9cc229d5806 # v4.1.9
+        if: inputs.normal_guest
+        with:
+          pattern: normal-guest-hashes-*-attempt${{ github.run_attempt }}
+          path: artifacts/normal-guest-hashes
+      - uses: actions/download-artifact@cc203385981b70ca67e1cc392babf9cc229d5806 # v4.1.9
         with:
           name: autoscaling-capabilities-attempt${{ github.run_attempt }}
           path: artifacts/capabilities
@@ -66,6 +74,7 @@ jobs:
           token: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Verify complete source, native gate, image and kernel provenance
         env:
+          EXPECTED_NORMAL: ${{ toJSON(inputs.normal_guest) }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
@@ -73,6 +82,7 @@ jobs:
           python3 ci/release.py manifest --directory artifacts/images \
             --tag "$TAG" --arch "$ARCH" --source-commit "$SOURCE_COMMIT" --channel dsga \
             --capabilities artifacts/capabilities/autoscaling-capabilities.json \
+            --expected-normal-guest "$EXPECTED_NORMAL" --guest-evidence-root artifacts \
             --native-receipts artifacts/native --output output/distribution-manifest.json
           jq -r '.images[] | .image + "@" + .digest' output/distribution-manifest.json | while read -r image; do
             bash ci/registry-build.sh docker buildx imagetools inspect "$image" > /dev/null

@@ -19,6 +19,11 @@ class NormalReleaseTests(unittest.TestCase):
         self.base = test_release.ReleaseContractTests()
         self.base.setUp()
         self.images, self.lock = self.base.images, self.base.lock
+        self.package_path = Path(__file__).resolve().parents[1] / "compute/normal-ordinary-package-lock-amd64.json"
+        self.package_raw = self.package_path.read_bytes()
+        self.package = json.loads(self.package_raw)
+        self.assertEqual((len(self.package["inputs"]), len(self.package["files"])), (31, 74))
+        self.system = {}
         self.runtime = {"compute_ctl": "1" * 64, "neonvmd": "2" * 64, "dsga_resource_guard": "3" * 64}
         self.images["neonvm-daemon"]["runtime_elf_sha256"] = {k: self.runtime[k] for k in ("neonvmd", "dsga_resource_guard")}
         self.images["vm-builder"]["builder_sha256"] = "4" * 64
@@ -36,6 +41,11 @@ class NormalReleaseTests(unittest.TestCase):
             compute = self.images["compute-node-" + version]
             compute.update(postgres_source=self.lock["postgres"][version], postgres_elf_sha256="8" * 64,
                            runtime_elf_sha256={"compute_ctl": self.runtime["compute_ctl"]})
+            self.images["normal-guest-base-" + version]["base_sources"] = {
+                "carrier": self.lock["registry"] + "/carrier-" + version + "@sha256:" + "c" * 64,
+                "daemon": normal.immutable_reference(self.images["neonvm-daemon"]),
+                "compute": normal.immutable_reference(compute),
+            }
             item = self.images["vm-compute-node-" + version]
             item["guest_disk"]["system_mode"] = normal.MODE
             item["guest_disk"]["normal_guest"] = self.bundle(version)
@@ -44,21 +54,33 @@ class NormalReleaseTests(unittest.TestCase):
         item = self.images["vm-compute-node-" + version]
         pinned = self.lock["normal_guest_inputs"]
         base_ref = normal.immutable_reference(self.images["normal-guest-base-" + version])
-        inputs = {"base_image": base_ref, "disk_tools_image": normal.immutable_reference(self.images["neonvm-runner"]),
+        sources = self.images["normal-guest-base-" + version]["base_sources"]
+        inputs = {"base_sources": sources, "base_image": base_ref, "disk_tools_image": normal.immutable_reference(self.images["neonvm-runner"]),
                   "kernel_image": normal.immutable_reference(self.images["vm-kernel-normal"]),
                   "neon_source": self.base.neon, "guest_autoscaling_source": self.lock["autoscaling_commit"],
                   "postgres_major": int(version[1:]), "postgres_elf_sha256": "8" * 64,
                   "builder_sha256": "4" * 64, "kernel_sha256": "5" * 64, "runtime_elf_sha256": self.runtime}
+        # 使用独立读取的原锁构造合成回执。输入大小是测试值，系统另含一个非普通包文件。
+        files = [{"path": f["path"], "sha256": f["sha256"], "bytes": int(f["bytes"])}
+                 for f in self.package["files"]]
+        files.append({"path": "/fixture", "sha256": "e" * 64, "bytes": 11})
+        self.system[version] = json.dumps({
+            "protocol_version": 3, "profile_id": "neon-dsga-normal-system-source-v3",
+            "declared_image_sha256": base_ref.rsplit(":", 1)[1], "files": files,
+        }).encode()
+        system_sha = hashlib.sha256(self.system[version]).hexdigest()
         docs = {"assembly-inputs.json": inputs,
                 "base-provenance.json": {"base_image": base_ref, "platform_image": base_ref,
                     "config_digest": "sha256:" + "9" * 64, "labels": {
+                        **normal.base_labels(sources),
                         "org.opencontainers.image.revision": self.base.neon,
                         "io.neon.guest.autoscaling.source": self.lock["autoscaling_commit"],
                         "io.neon.pg.major": version[1:], "io.neon.pg.source": self.lock["postgres"][version],
                         "io.neon.ordinary.package-lock.sha256": pinned["ordinary_package_lock_sha256"]}},
                 "ordinary-input-readback.json": {"kind": "normal-ordinary-input-readback", "protocol_version": 1,
-                    "package_lock_sha256": pinned["ordinary_package_lock_sha256"], "derived_file_count": 1,
-                    "inputs": [{"path": "apk/input.apk", "sha256": "a" * 64, "bytes": 10}]},
+                    "package_lock_sha256": pinned["ordinary_package_lock_sha256"], "derived_file_count": len(self.package["files"]),
+                    "inputs": [{"path": path, "sha256": pin, "bytes": index + 1}
+                               for index, (path, pin) in enumerate(sorted(self.package["inputs"].items()))]},
                 "oci-metadata.json": {"containerimage.digest": item["digest"]},
                 "normal-readback.json": {"kind": "normal-guest-oci-readback", "protocol_version": 1, "builder_sha256": "4" * 64,
                     "oci": {"image_digest": item["digest"], "architecture": "linux/amd64", "platform_manifest_digest": item["digest"],
@@ -69,7 +91,7 @@ class NormalReleaseTests(unittest.TestCase):
                              "system_profile": "neon-dsga-normal-system-source-v3", "build_plan_sha256": pinned["build_plan_sha256"],
                              "base_image_sha256": base_ref.rsplit(":", 1)[1], "postgres_major": int(version[1:]),
                              "postgres_elf_sha256": "8" * 64, "runtime_elf_sha256": self.runtime,
-                             "system_manifest_sha256": "c" * 64, "native_birth_manifest_sha256": "d" * 64}}}
+                             "system_manifest_sha256": system_sha, "native_birth_manifest_sha256": "d" * 64}}}
         raw = {name: json.dumps(value) for name, value in docs.items()}
         archive_sha = hashlib.sha256(b"synthetic archive fixture").hexdigest()
         receipt = {"kind": "normal-guest-assembly", "protocol_version": 1, "build_mode": normal.MODE,
@@ -77,7 +99,7 @@ class NormalReleaseTests(unittest.TestCase):
                    "packaging_source": self.base.neon, "compute_source": self.base.neon,
                    "guest_autoscaling_source": self.lock["autoscaling_commit"], "postgres_source": self.lock["postgres"][version],
                    "postgres_major": int(version[1:]), "disk_sha256": item["guest_disk"]["sha256"], "kernel_sha256": "5" * 64,
-                   "system_manifest_sha256": "c" * 64, "native_birth_manifest_sha256": "d" * 64, "runtime_elf_sha256": self.runtime,
+                   "system_manifest_sha256": system_sha, "native_birth_manifest_sha256": "d" * 64, "runtime_elf_sha256": self.runtime,
                    "files_sha256": {**{name: hashlib.sha256(value.encode()).hexdigest() for name, value in raw.items()}, "guest.oci.tar": archive_sha}}
         return {"assembly_json": json.dumps(receipt), "documents": raw, "archive_sha256": archive_sha}
 
@@ -96,6 +118,295 @@ class NormalReleaseTests(unittest.TestCase):
             raw = json.dumps(value)
             proof["documents"][filename] = raw
             self.mutate("assembly-receipt.json", lambda receipt: receipt["files_sha256"].update({filename: hashlib.sha256(raw.encode()).hexdigest()}), version)
+
+    def test_ordinary_lock_requires_the_original_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = Path(tmp) / "package.json"
+            candidate.write_bytes(self.package_raw + b"\n")
+            with mock.patch.object(normal, "_PACKAGE_LOCK", candidate):
+                with self.assertRaisesRegex(ValueError, "pinned bytes"):
+                    self.base.manifest()
+                candidate.unlink()
+                candidate.symlink_to(self.package_path)
+                with self.assertRaises(ValueError):
+                    self.base.manifest()
+
+    def test_ordinary_input_inventory_tracks_every_locked_path_in_builder_order(self):
+        operations = [
+            lambda d: d.update(derived_file_count=73),
+            lambda d: d.update(derived_file_count=74.0),
+            lambda d: d["inputs"].pop(),
+            lambda d: d["inputs"].append(d["inputs"][0]),
+            lambda d: d["inputs"].reverse(),
+            lambda d: d["inputs"][0].update(d["inputs"][1]),
+            lambda d: d["inputs"][-1].update(path="apk/other.apk"),
+            lambda d: d["inputs"][15].update(sha256="a" * 64),
+            lambda d: d["inputs"][0].update(bytes=True),
+            lambda d: d["inputs"][0].update(bytes=0),
+            lambda d: d["inputs"][0].update(bytes=(256 << 20) + 1),
+            lambda d: d["inputs"][0].update(extra=False),
+            lambda d: d.update(extra=False),
+        ]
+        for version in ("v17", "v18"):
+            proof = self.proof(version)
+            for number, change in enumerate(operations):
+                with self.subTest(version=version, case=number):
+                    original = copy.deepcopy(proof)
+                    self.mutate("ordinary-input-readback.json", change, version)
+                    with self.assertRaisesRegex(ValueError, "ordinary"):
+                        self.base.manifest()
+                    proof.update(original)
+
+    def test_ordinary_sizes_must_agree_between_the_two_actual_majors(self):
+        for version in ("v17", "v18"):
+            self.mutate("ordinary-input-readback.json", lambda d: d["inputs"][-1].update(bytes=782), version)
+            if version == "v17":
+                with self.assertRaisesRegex(ValueError, "ordinary observations"):
+                    self.base.manifest()
+        self.base.manifest()
+
+    def test_ordinary_system_matches_the_real_file_inventory_and_source_hash(self):
+        for version in ("v17", "v18"):
+            receipt, docs = normal.unpack(self.proof(version))
+            raw = self.system[version]
+            normal._ordinary_system(raw, receipt, docs)
+            with self.assertRaisesRegex(ValueError, "manifest digest"):
+                normal._ordinary_system(raw + b" ", receipt, docs)
+            for name, change in [
+                ("missing", lambda items: items.pop(0)),
+                ("duplicate", lambda items: items.append(items[0])),
+                ("path", lambda items: items[40].update(path="/other")),
+                ("sha256", lambda items: items[73].update(sha256="a" * 64)),
+                ("bytes", lambda items: items[0].update(bytes=str(items[0]["bytes"]))),
+                ("size", lambda items: items[3].update(bytes=1)),
+            ]:
+                with self.subTest(version=version, case=name):
+                    # 同步改动两份摘要，保证失败来自逐项核对，而非只检查最外层摘要。
+                    system = json.loads(raw)
+                    change(system["files"])
+                    altered = json.dumps(system).encode()
+                    digest = hashlib.sha256(altered).hexdigest()
+                    receipt["system_manifest_sha256"] = digest
+                    docs["normal-readback.json"]["root"]["system_manifest_sha256"] = digest
+                    with self.assertRaisesRegex(ValueError, "ordinary (derived|system file)"):
+                        normal._ordinary_system(altered, receipt, docs)
+
+    def _ci_pair(self, root):
+        # 与两个实际生产者分开构造最小索引；不调用待测函数反算期望。
+        paths = {}
+        for version in ("v17", "v18"):
+            directory = root / "images" / f"images-vm-compute-{version}-attempt2"
+            if version == "v17":
+                directory /= "normal-v17"
+            directory.mkdir(parents=True)
+            digests = {}
+            for name in ("normal-guest-base-" + version, "vm-compute-node-" + version):
+                raw = (json.dumps(self.images[name], indent=2) + "\n").encode()
+                (directory / (name + ".json")).write_bytes(raw)
+                digests[name + ".json"] = hashlib.sha256(raw).hexdigest()
+            base = self.images["normal-guest-base-" + version]
+            vm = self.images["vm-compute-node-" + version]
+            proof = self.proof(version)
+            receipt = json.loads(proof["assembly_json"])
+            files = {name: hashlib.sha256(raw.encode()).hexdigest() for name, raw in proof["documents"].items()}
+            sources = (json.dumps(base["base_sources"], sort_keys=True) + "\n").encode()
+            files.update({
+                "guest.oci.tar": proof["archive_sha256"],
+                "assembly-receipt.json": hashlib.sha256(proof["assembly_json"].encode()).hexdigest(),
+                "native-build.json": receipt["native_birth_manifest_sha256"],
+                "dsga-normal-system-source.json": receipt["system_manifest_sha256"],
+                "base-registry-after.json": base["digest"][7:], "guest-registry-after.json": vm["digest"][7:],
+                "base-sources.json": hashlib.sha256(sources).hexdigest(),
+                "base-metadata.json": "9" * 64, "base.oci.tar": "8" * 64,
+            })
+            self.assertEqual(len(files), 14)
+            index = dict(schema="normal-guest-hashes-v1", source=self.base.neon, pg=version,
+                         run="123456", attempt="2", sums="7" * 64, files=files, records=digests)
+            path = root / "normal-guest-hashes" / f"normal-guest-hashes-{version}-attempt2" / "index.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(index, sort_keys=True, separators=(",", ":")) + "\n")
+            paths[version] = path
+        return paths
+
+    def test_guest_intent_is_independent_of_both_disk_declarations(self):
+        legacy = test_release.ReleaseContractTests()
+        legacy.setUp()
+        manifest = legacy.manifest()
+        normal.verify_guest_intent(manifest, False, None)
+        for wrong in (True, None, 0, "false"):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "requested mode"):
+                normal.verify_guest_intent(manifest, wrong, None)
+        with self.assertRaisesRegex(ValueError, "requested mode"):
+            normal.verify_guest_intent(self.base.manifest(), False, None)
+
+    def test_guest_intent_requires_the_exact_dual_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = self._ci_pair(root)
+            manifest = self.base.manifest()
+            normal.verify_guest_intent(manifest, True, root)
+            for version, path in paths.items():
+                raw = path.read_bytes()
+                path.unlink()
+                with self.assertRaises(ValueError):
+                    normal.verify_guest_intent(manifest, True, root)
+                path.symlink_to(paths["v18" if version == "v17" else "v17"])
+                with self.assertRaises(ValueError):
+                    normal.verify_guest_intent(manifest, True, root)
+                path.unlink()
+                for key, value in (("pg", "v16"), ("attempt", "1"), ("run", "999"),
+                                   ("source", "a" * 40), ("sums", "0" * 64), ("unknown", False)):
+                    with self.subTest(version=version, key=key):
+                        altered = json.loads(raw)
+                        altered[key] = value
+                        path.write_text(json.dumps(altered, sort_keys=True, separators=(",", ":")) + "\n")
+                        with self.assertRaises(ValueError):
+                            normal.verify_guest_intent(manifest, True, root)
+                path.write_bytes(raw)
+            paths["v17"].write_bytes(paths["v18"].read_bytes())
+            with self.assertRaises(ValueError):
+                normal.verify_guest_intent(manifest, True, root)
+
+    def test_guest_indexes_bind_the_actual_records_and_readbacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = self._ci_pair(root)
+            manifest = self.base.manifest()
+            for version, path in paths.items():
+                raw = path.read_bytes()
+                for section in ("records", "files"):
+                    for name in json.loads(raw)[section]:
+                        with self.subTest(pg=version, section=section, name=name):
+                            changed = json.loads(raw)
+                            if name in ("base-metadata.json", "base.oci.tar"):
+                                del changed[section][name]
+                            else:
+                                changed[section][name] = "5" * 64
+                            path.write_text(json.dumps(changed, sort_keys=True, separators=(",", ":")) + "\n")
+                            with self.assertRaises(ValueError):
+                                normal.verify_guest_intent(manifest, True, root)
+                path.write_bytes(raw)
+                directory = root / "images" / f"images-vm-compute-{version}-attempt2"
+                record, = directory.rglob("vm-compute-node-*.json")
+                original = record.read_bytes()
+                record.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, "record bytes"):
+                    normal.verify_guest_intent(manifest, True, root)
+                record.write_bytes(original)
+                # 索引和记录一同改变仍须与已经核过的发行清单一致。
+                altered = json.loads(original)
+                altered["source_commit"] = "a" * 40
+                altered = json.dumps(altered).encode()
+                record.write_bytes(altered)
+                changed = json.loads(raw)
+                changed["records"][record.name] = hashlib.sha256(altered).hexdigest()
+                path.write_text(json.dumps(changed, sort_keys=True, separators=(",", ":")) + "\n")
+                with self.assertRaisesRegex(ValueError, "verified manifest"):
+                    normal.verify_guest_intent(manifest, True, root)
+                record.write_bytes(original)
+                path.write_bytes(raw)
+
+    def test_normal_intent_and_witnesses_reach_both_release_boundaries(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        dispatcher = (workflows / "dsga-release.yml").read_text()
+        validate = dispatcher.split("\n  validate:\n", 1)[1].split("\n  helm:", 1)[0]
+        self.assertIn("      normal_guest: ${{ inputs.normal_guest }}\n", validate)
+        publication = dispatcher.split("\n  publish:\n", 1)[1]
+        check = (workflows / "_validate-dsga.yml").read_text()
+        self.assertIn("      normal_guest:\n        type: boolean\n        required: true", check)
+        for step in (check, publication):
+            self.assertIn("EXPECTED_NORMAL: ${{ toJSON(inputs.normal_guest) }}", step)
+            self.assertIn('--expected-normal-guest "$EXPECTED_NORMAL" --guest-evidence-root artifacts', step)
+            self.assertIn("pattern: normal-guest-hashes-*-attempt${{ github.run_attempt }}", step)
+            self.assertIn("path: artifacts/normal-guest-hashes", step)
+        self.assertIn("pattern: images-vm-compute-*-attempt${{ github.run_attempt }}", publication)
+        self.assertLess(publication.index("--expected-normal-guest"), publication.index("gh release create"))
+
+    def test_base_sources_per_major_and_each_proof(self):
+        # 即使旧摘要同时在文档和外层文件表被重算，也要比对本轮独立基底回执。
+        for version in ("v17", "v18"):
+            record = self.images["normal-guest-base-" + version]
+            source = record["base_sources"]
+            disk = self.images["vm-compute-node-" + version]["guest_disk"]
+            original = copy.deepcopy(self.proof(version))
+            for role in ("carrier", "compute", "daemon"):
+                stale = source[role][:-64] + "f" * 64
+                for stage in ("inputs", "labels", "record", "missing"):
+                    with self.subTest(version=version, role=role, stage=stage):
+                        if stage == "inputs":
+                            self.mutate("assembly-inputs.json", lambda d: d["base_sources"].update({role: stale}), version)
+                        elif stage == "labels":
+                            self.mutate("base-provenance.json",
+                                        lambda d: d["labels"].update({"io.neon.guest." + role: stale}), version)
+                        elif stage == "record":
+                            record["base_sources"] = source | {role: stale}
+                        else:
+                            self.mutate("base-provenance.json", lambda d: d["labels"].pop("io.neon.guest." + role), version)
+                        with self.assertRaises(ValueError):
+                            self.base.manifest()
+                        disk["normal_guest"] = copy.deepcopy(original)
+                        record["base_sources"] = source
+
+    def test_base_sources_must_match_independent_runtime(self):
+        # 输入、标签和基底声明一致仍不充分，必须回到独立运行镜像的原始 digest。
+        for role in ("compute", "daemon"):
+            with self.subTest(role=role):
+                base = self.images["normal-guest-base-v18"]["base_sources"]
+                saved = base[role]
+                original = copy.deepcopy(self.proof())
+                base[role] = saved[:-64] + "e" * 64
+                self.mutate("assembly-inputs.json", lambda d: d.update(base_sources=base))
+                self.mutate("base-provenance.json",
+                            lambda d: d["labels"].update({"io.neon.guest." + role: base[role]}))
+                with self.assertRaisesRegex(ValueError, "same-run Compute/Daemon"):
+                    self.base.manifest()
+                base[role] = saved
+                self.images["vm-compute-node-v18"]["guest_disk"]["normal_guest"] = original
+
+    def test_base_sources_cannot_promote_guard_only_candidate(self):
+        for name in ("assembly-inputs.json", "assembly-receipt.json"):
+            original = copy.deepcopy(self.proof())
+            self.mutate(name, lambda doc: doc.update(ordinary_guard={}))
+            with self.assertRaisesRegex(ValueError, "ordinary Guard candidate"):
+                self.base.manifest()
+            self.images["vm-compute-node-v18"]["guest_disk"]["normal_guest"] = original
+
+    def test_base_sources_duplicate_key_on_reloading_record(self):
+        # 重新读取时也必须拒绝同名字段，不能按最后一项替换已固定输入。
+        with tempfile.TemporaryDirectory() as directory:
+            original = self.images["normal-guest-base-v17"]
+            raw = json.dumps(original, sort_keys=True)
+            damaged = raw.replace('"base_sources":', '"base_sources": {}, "base_sources":', 1)
+            self.assertNotEqual(damaged, raw)
+            (Path(directory) / "base.json").write_text(damaged)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                release.load_images(directory)
+
+    def test_base_sources_cli_requires_original_inputs(self):
+        environment = {"GITHUB_REPOSITORY": "william-lbn/neon", "GITHUB_RUN_ID": "123456", "GITHUB_RUN_ATTEMPT": "2"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            materials = root / "base-sources.json"
+            output = root / "output.json"
+            item = self.images["normal-guest-base-v17"]
+            argv = ["release.py", "record", "--name", item["name"], "--image", item["image"],
+                    "--digest", item["digest"], "--output", str(output), "--arch", "amd64"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, environment), \
+                    mock.patch.object(release, "LOCK", self.lock), \
+                    mock.patch.object(release.subprocess, "check_output", return_value=self.base.neon):
+                with self.assertRaises(ValueError):
+                    release.main()
+                self.assertFalse(output.exists())
+                argv.extend(["--normal-base-sources", str(materials)])
+                for wrong in ['{"compute":1,"compute":2}', '{}',
+                              json.dumps(self.images["normal-guest-base-v18"]["base_sources"])]:
+                    materials.write_text(wrong)
+                    with self.assertRaises(ValueError):
+                        release.main()
+                    self.assertFalse(output.exists())
+                materials.write_text(json.dumps(item["base_sources"]))
+                release.main()
+                self.assertEqual(json.loads(output.read_text()), item)
 
     def test_complete_pair_is_schema_three_and_keeps_qualification_closed(self):
         output = self.base.manifest()
@@ -194,6 +505,12 @@ class NormalReleaseTests(unittest.TestCase):
             (root / "assembly-receipt.json").write_text(proof["assembly_json"])
             for name, raw in proof["documents"].items(): (root / name).write_text(raw)
             (root / "guest.oci.tar").write_bytes(b"synthetic archive fixture")
+            (root / "dsga-normal-system-source.json").write_bytes(self.system["v18"])
+            system = root / "dsga-normal-system-source.json"
+            system.write_bytes(self.system["v17"])
+            with self.assertRaisesRegex(ValueError, "manifest digest"):
+                normal.read_bundle(root)
+            system.write_bytes(self.system["v18"])
             self.assertEqual(normal.read_bundle(root), proof)
             (root / "normal-readback.json").unlink()
             (root / "normal-readback.json").symlink_to(root / "oci-metadata.json")
@@ -232,6 +549,7 @@ class NormalReleaseTests(unittest.TestCase):
             (bundle / "assembly-receipt.json").write_text(proof["assembly_json"])
             for name, raw in proof["documents"].items(): (bundle / name).write_text(raw)
             (bundle / "guest.oci.tar").write_bytes(b"synthetic archive fixture")
+            (bundle / "dsga-normal-system-source.json").write_bytes(self.system["v18"])
             for name, record in self.images.items(): (records / (name + ".json")).write_text(json.dumps(record))
             output = root / "record.json"
             argv = ["release.py", "record", "--name", item["name"], "--image", item["image"], "--digest", item["digest"],

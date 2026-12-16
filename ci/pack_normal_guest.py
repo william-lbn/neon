@@ -2,6 +2,7 @@
 """从固定输入组装 normal Guest，生成离线 OCI 并独立读回最终根盘。"""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 
 import dsga_release
+import normal_release
 import ordinary_guard
 import release
 
@@ -47,7 +49,7 @@ def read_inputs(path):
     files = ("builder_sha256", "kernel_sha256", "postgres_elf_sha256")
     sources = ("neon_source", "guest_autoscaling_source")
     required = {*images, *files, *sources, "postgres_major"}
-    if (not isinstance(value, dict) or not required <= value.keys() <= required | {"runtime_elf_sha256", "ordinary_guard"}
+    if (not isinstance(value, dict) or not required <= value.keys() <= required | {"runtime_elf_sha256", "ordinary_guard", "base_sources"}
             or type(value["postgres_major"]) is not int or value["postgres_major"] not in (17, 18)):
         raise ValueError("Invalid normal Guest assembly inputs")
     for field in images:
@@ -63,6 +65,8 @@ def read_inputs(path):
         if (not isinstance(runtime, dict) or set(runtime) != {"compute_ctl", "neonvmd", "dsga_resource_guard"}
                 or not all(pinned_sha(item, release.SHA256) for item in runtime.values())):
             raise ValueError("Normal Guest runtime executables must each be independently pinned")
+    if "base_sources" in value:
+        normal_release.base_sources(value["base_sources"], "v" + str(value["postgres_major"]), release.LOCK["registry"])
     if "ordinary_guard" in value:
         ordinary_guard.validate(value, pinned_sha, release.SHA, release.SHA256)
     return value
@@ -116,11 +120,16 @@ def verify_base_provenance(inputs, postgres_source, package_lock_sha256):
         "io.neon.pg.source": postgres_source,
         "io.neon.ordinary.package-lock.sha256": package_lock_sha256,
     }
+    # 历史内部候选仍按原格式读取。正式发行在调用前强制提供全套来源。
+    if "base_sources" in inputs:
+        sources = normal_release.base_sources(inputs["base_sources"], "v" + str(inputs["postgres_major"]),
+                                              release.LOCK["registry"])
+        expected.update(normal_release.base_labels(sources))
     if not isinstance(labels, dict) or any(labels.get(key) != value for key, value in expected.items()):
         raise ValueError("Normal Guest base source labels differ from the locked assembly inputs")
     # 标签从该平台基础镜像读回；既有独立验收继续验证内核、PG ELF 和根盘。
     return {"base_image": inputs["base_image"], "platform_image": reference,
-            "config_digest": config["digest"], "labels": expected}
+            "config_digest": config["digest"], "labels": {key: labels[key] for key in expected}}
 
 
 def docker_build(builder, dockerfile, context, destination, arguments, options=()):
@@ -186,6 +195,41 @@ def assembly_receipt(directory, tag, inputs, pinned, postgres_source, packaging_
     }
 
 
+def retain_root_bindings(disk, candidate, receipt):
+    """以独立读盘的原始字节摘要验证清单，不能从预期输入反推。"""
+    for name, key in (("native-build.json", "native_birth_manifest_sha256"),
+                      ("dsga-normal-system-source.json", "system_manifest_sha256")):
+        original = disk / name
+        if original.is_symlink() or not original.is_file():
+            raise ValueError(f"Missing original Guest binding material: {name}")
+        staged = candidate / name
+        with original.open("rb") as source, staged.open("xb") as target:
+            shutil.copyfileobj(source, target)
+        if not staged.stat().st_size or file_sha(staged) != receipt.get(key):
+            raise ValueError(f"Guest binding material differs from independent root readback: {name}")
+
+
+@contextmanager
+def assembly_workspace(output):
+    """失败时保留本次私有工作区。仅成功时移交候选，再释放临时根盘。"""
+    if output.is_symlink() or output.exists():
+        raise FileExistsError(output)
+    scratch = Path(tempfile.mkdtemp(prefix=".normal-guest-", dir=output.parent))
+    try:
+        candidate = scratch / "candidate"
+        candidate.mkdir(mode=0o700)
+        yield scratch, candidate
+        if output.is_symlink() or output.exists():
+            raise FileExistsError(output)
+        candidate.rename(output)
+    except BaseException as error:
+        # 原异常和退出码不变。独立重试用新目录，禁止覆盖前次尝试。
+        error.add_note(f"Normal Guest work retained next to output in {scratch.name}")
+        raise
+    # 原盘与 OCI 已核对，正式目录只含既定文件。先释放临时盘再从 registry 独立取盘。
+    shutil.rmtree(scratch)
+
+
 def pack(args):
     inputs = read_inputs(args.inputs)
     repository, separator, tag = args.tag.rpartition(":")
@@ -223,18 +267,15 @@ def pack(args):
         if (repository != f"{lock['registry']}/vm-compute-node-v{major}"
                 or inputs["neon_source"] != packaging_source
                 or inputs["guest_autoscaling_source"] != actual
-                or "runtime_elf_sha256" not in inputs):
+                or "base_sources" not in inputs or "runtime_elf_sha256" not in inputs):
             raise ValueError("Normal Guest release assembly must use the current run's locked product material")
-    output = args.output.resolve()
-    if output.exists():
-        raise FileExistsError(output)
+    # 只解析父路径，末级悬空链接也属于冲突，不能把原件移到链接目标。
+    output = args.output.parent.resolve() / args.output.name
     postgres_source = lock["postgres"][f"v{major}"]
-    base_provenance = verify_base_provenance(inputs, postgres_source, pinned["ordinary_package_lock_sha256"])
-    # 只有最终 OCI 独立读回成功才公开完成目录。构建或验证中断后可以用相同产物名重试。
-    with tempfile.TemporaryDirectory(prefix=".normal-guest-", dir=output.parent) as directory:
-        scratch = Path(directory)
-        candidate = scratch / "candidate"
-        candidate.mkdir()
+    with assembly_workspace(output) as (scratch, candidate):
+        (candidate / "assembly-inputs.json").write_text(json.dumps(inputs, indent=2, sort_keys=True) + "\n")
+        base_provenance = verify_base_provenance(inputs, postgres_source, pinned["ordinary_package_lock_sha256"])
+        (candidate / "base-provenance.json").write_text(json.dumps(base_provenance, indent=2, sort_keys=True) + "\n")
         context = scratch / "input"
         context.mkdir()
         guard_args = ordinary_guard.stage(context, inputs, args.ordinary_guard,
@@ -247,12 +288,15 @@ def pack(args):
         if file_sha(staged_builder) != inputs["builder_sha256"]:
             raise ValueError("Staged Normal Guest Builder differs from the pinned input")
         original = args.ordinary_source_root.resolve(strict=True)
-        receipt = subprocess.check_output([
-            staged_builder, "--system-mode=normal-split-v3", "--normal-ordinary-controls-version=2",
-            f"--normal-ordinary-package-lock={ordinary}",
-            f"--normal-ordinary-package-lock-sha256={pinned['ordinary_package_lock_sha256']}",
-            f"--normal-ordinary-input-root={original}",
-        ])
+        # Builder 非零退出也保留已经产生的原始 stdout，仅供本次私有诊断。
+        builder_readback = scratch / "builder-input-readback.json"
+        with builder_readback.open("xb") as target:
+            subprocess.run([
+                staged_builder, "--system-mode=normal-split-v3", "--normal-ordinary-controls-version=2",
+                f"--normal-ordinary-package-lock={ordinary}",
+                f"--normal-ordinary-package-lock-sha256={pinned['ordinary_package_lock_sha256']}",
+                f"--normal-ordinary-input-root={original}",
+            ], check=True, stdout=target)
         # 文件集合来自已锁定的包清单。容器在使用暂存输入前重新校验全部文件。
         for path in read_json(ordinary.read_bytes())["inputs"]:
             stage = context / "ordinary-sources" / path
@@ -266,11 +310,9 @@ def pack(args):
             "POSTGRES_SHA256": inputs["postgres_elf_sha256"], **guard_args,
         }, ("--target", "disk"))
         generated = disk / "ordinary-input-readback.json"
-        if read_json(generated.read_bytes()) != read_json(receipt):
+        if read_json(generated.read_bytes()) != read_json(builder_readback.read_bytes()):
             raise ValueError("Guest build observed a different ordinary source tree")
         shutil.copyfile(generated, candidate / generated.name)
-        (candidate / "assembly-inputs.json").write_text(json.dumps(inputs, indent=2, sort_keys=True) + "\n")
-        (candidate / "base-provenance.json").write_text(json.dumps(base_provenance, indent=2, sort_keys=True) + "\n")
         disk_sha = file_sha(disk / "disk.qcow2")
         archive, metadata = candidate / "guest.oci.tar", candidate / "oci-metadata.json"
         docker_build(args.buildx_builder, "normal-guest-oci.Dockerfile", disk, f"type=oci,dest={archive}", {
@@ -296,23 +338,14 @@ def pack(args):
             "--output", str(candidate / "normal-readback.json"),
         ], check=True, cwd=scratch, env={**os.environ, "TMPDIR": str(scratch)})
         receipt = assembly_receipt(candidate, args.tag, inputs, pinned, postgres_source, packaging_source, disk_sha, execution)
+        if execution is not None or replacement is not None:
+            retain_root_bindings(disk, candidate, receipt)
         if replacement is not None:
-            # 保留配置绑定需要的原字节，校验依据是独立挂载后的实际根盘回执。
-            for name, key in (("native-build.json", "native_birth_manifest_sha256"),
-                              ("dsga-normal-system-source.json", "system_manifest_sha256")):
-                original = disk / name
-                if not original.is_file() or original.is_symlink():
-                    raise ValueError(f"Missing original Guest binding material: {name}")
-                staged = candidate / name
-                shutil.copyfile(original, staged)
-                if file_sha(staged) != receipt[key]:
-                    raise ValueError(f"Guest binding material differs from independent root readback: {name}")
             system = read_json((candidate / "dsga-normal-system-source.json").read_bytes())
             ordinary_guard.verify_system(system, inputs, (context / "ordinary-guard").stat().st_size)
             receipt["ordinary_guard"] = replacement
             receipt["lfc_sha256"] = guard_args["LFC_SHA256"]
         (candidate / "assembly-receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-        candidate.rename(output)
 
 
 def main():

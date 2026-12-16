@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use compute_api::privilege::Privilege;
 use compute_api::responses::{
-    ComputeConfig, ComputeCtlConfig, ComputeMetrics, ComputeStatus, LfcOffloadState,
-    LfcPrewarmState, TlsConfig,
+    ComputeConfig, ComputeCtlConfig, ComputeMetrics, ComputeStatus, ComputeStatusResponse,
+    LfcOffloadState, LfcPrewarmState, TlsConfig,
 };
 use compute_api::spec::{
     ComputeAudit, ComputeFeature, ComputeMode, ComputeSpec, ExtVersion, GenericOption,
@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use std::{env, fs};
+use tokio::sync::oneshot;
 use tokio::{spawn, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info, instrument, warn};
@@ -66,6 +67,9 @@ use crate::{config, extension_server, local_proxy};
 
 pub static SYNC_SAFEKEEPERS_PID: AtomicU32 = AtomicU32::new(0);
 pub static PG_PID: AtomicU32 = AtomicU32::new(0);
+
+mod startup;
+
 // This is an arbitrary build tag. Fine as a default / for testing purposes
 // in-case of not-set environment var
 const BUILD_TAG_DEFAULT: &str = "latest";
@@ -193,8 +197,20 @@ pub struct RemoteExtensionMetrics {
     total_ext_download_size: u64,
 }
 
+// Only the live state under the compute mutex may answer /configure.
+// Cloned snapshots must neither answer it nor keep its channel alive.
+#[derive(Debug, Default)]
+struct ConfigurationReply(Option<oneshot::Sender<ComputeStatusResponse>>);
+
+impl Clone for ConfigurationReply {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ComputeState {
+    configuration_reply: ConfigurationReply,
     pub start_time: DateTime<Utc>,
     pub pg_start_time: Option<DateTime<Utc>>,
     pub status: ComputeStatus,
@@ -228,6 +244,10 @@ pub struct ComputeState {
     /// WAL flush LSN that is set after terminating Postgres and syncing safekeepers if
     /// mode == ComputeMode::Primary. None otherwise
     pub terminate_flush_lsn: Option<Lsn>,
+    // 与启动使用的原始快照在同一把锁下冻结。在线配置不得改变此字段。
+    postmaster_mode: Option<ComputeMode>,
+    // 仅由本次进程的退出路径设置，防止迟到的刷新或配置完成覆盖失败。
+    exiting_after_failure: bool,
     pub(crate) promote_state: Option<crate::compute_promote::PromotionTask>,
 
     pub metrics: ComputeMetrics,
@@ -239,6 +259,7 @@ impl ComputeState {
             start_time: Utc::now(),
             pg_start_time: None,
             status: ComputeStatus::Empty,
+            configuration_reply: ConfigurationReply::default(),
             last_active: None,
             error: None,
             pspec: None,
@@ -247,6 +268,8 @@ impl ComputeState {
             lfc_prewarm_state: LfcPrewarmState::default(),
             lfc_offload_state: LfcOffloadState::default(),
             terminate_flush_lsn: None,
+            postmaster_mode: None,
+            exiting_after_failure: false,
             promote_state: None,
             lfc_prewarm_token: CancellationToken::new(),
             lfc_prewarm_exit: crate::compute_prewarm::OriginalPrewarmExit::default(),
@@ -261,7 +284,36 @@ impl ComputeState {
         self.pspec = Some(pspec);
     }
 
+    /// Register the reply before notifying the startup or reconfiguration thread.
+    /// The caller holds the mutex from admission through the spec update.
+    pub(crate) fn begin_configuration(
+        &mut self,
+        state_changed: &Condvar,
+    ) -> oneshot::Receiver<ComputeStatusResponse> {
+        debug_assert!(matches!(
+            self.status,
+            ComputeStatus::Empty | ComputeStatus::Running
+        ));
+        debug_assert!(self.configuration_reply.0.is_none());
+        let (tx, rx) = oneshot::channel();
+        self.configuration_reply.0 = Some(tx);
+        self.set_status(ComputeStatus::ConfigurationPending, state_changed);
+        rx
+    }
+
+    fn fail_shutdown(&mut self, state_changed: &Condvar, phase: &'static str) {
+        self.terminate_flush_lsn = None;
+        if self.status != ComputeStatus::Failed || self.error.is_none() {
+            self.error = Some(phase.to_owned());
+        }
+        self.exiting_after_failure = true;
+        self.set_status(ComputeStatus::Failed, state_changed);
+    }
+
     pub fn set_status(&mut self, status: ComputeStatus, state_changed: &Condvar) {
+        if self.exiting_after_failure && status != ComputeStatus::Failed {
+            return;
+        }
         if status != ComputeStatus::Running {
             // 发出取消不表示资源已退出，不改成 Cancelled 或允许后继覆盖。
             self.lfc_prewarm_token.cancel();
@@ -270,6 +322,20 @@ impl ComputeState {
         let prev = self.status;
         info!("Changing compute status from {} to {}", prev, status);
         self.status = status;
+        // Freeze the first outcome while it still belongs to this request.
+        // A later refresh, shutdown, or /configure can win the race to the mutex.
+        if matches!(
+            status,
+            ComputeStatus::Running
+                | ComputeStatus::Failed
+                | ComputeStatus::TerminationPendingFast
+                | ComputeStatus::TerminationPendingImmediate
+                | ComputeStatus::Terminated
+        ) && let Some(reply) = self.configuration_reply.0.take()
+        {
+            // A disconnected HTTP caller does not cancel the compute operation.
+            let _ = reply.send(ComputeStatusResponse::from(&*self));
+        }
         state_changed.notify_all();
 
         COMPUTE_CTL_UP.reset();
@@ -279,6 +345,9 @@ impl ComputeState {
     }
 
     pub fn set_failed_status(&mut self, err: anyhow::Error, state_changed: &Condvar) {
+        if self.exiting_after_failure {
+            return;
+        }
         self.error = Some(format!("{err:?}"));
         self.set_status(ComputeStatus::Failed, state_changed);
     }
@@ -472,7 +541,10 @@ fn maybe_cgexec(cmd: &str) -> Command {
 
 // crate内原生门禁需要保留实际启动句柄；字段仍私有，不扩大外部控制API。
 pub(crate) struct PostgresHandle {
-    postgres: std::process::Child,
+    postgres: startup::Postmaster,
+    // 跟随原启动句柄，关停时不再从可变文件猜本次进程选择了哪种协议。
+    root_registered: bool,
+    stop_logs: Option<CancellationToken>,
     log_collector: JoinHandle<Result<()>>,
 }
 
@@ -785,8 +857,11 @@ impl ComputeNode {
         let mut delay_exit = false;
         let mut vm_monitor = None;
         let mut pg_process: Option<PostgresHandle> = None;
+        let mut shutdown_sync_allowed = true;
 
-        match this.start_compute(&mut pg_process) {
+        let started = this.start_compute(&mut pg_process);
+        let root_registered = pg_process.as_ref().is_some_and(|pg| pg.root_registered);
+        match started {
             Ok(()) => {
                 // Success! Launch remaining services (just vm-monitor currently)
                 vm_monitor =
@@ -796,25 +871,47 @@ impl ComputeNode {
                 // Something went wrong with the startup. Log it and expose the error to
                 // HTTP status requests.
                 error!("could not start the compute node: {:#}", err);
-                this.set_failed_status(err);
+                shutdown_sync_allowed = startup::sync::allow_cleanup(pg_process.is_some(), &err);
+                {
+                    let mut state = this.state.lock().unwrap();
+                    state.set_failed_status(err, &this.state_changed);
+                    // run 已决定退出。原始启动错误已通知配置调用方，不能被迟到刷新覆盖。
+                    state.exiting_after_failure = true;
+                }
                 delay_exit = true;
 
-                // If the error happened after starting PostgreSQL, kill it
-                if let Some(ref pg_process) = pg_process {
-                    kill(pg_process.pid(), Signal::SIGQUIT).ok();
+                // 先发布原错误。已派生但尚未就绪的进程也有唯一持有者。
+                // 启动失败不能因 PG 自行退出 0 被改写为成功。
+                if let Some(pg) = pg_process.take()
+                    && let Err(reason) = pg.finish_failed()
+                {
+                    shutdown_sync_allowed = false;
+                    error!(%reason, "postmaster cleanup incomplete, skipping shutdown sync");
                 }
             }
         }
 
-        // If startup was successful, or it failed in the late stages,
-        // PostgreSQL is now running. Wait until it exits.
-        let exit_code = if let Some(pg_handle) = pg_process {
-            let exit_status = this.wait_postgres(pg_handle);
-            info!("Postgres exited with code {}, shutting down", exit_status);
-            exit_status.code()
-        } else {
-            None
-        };
+        // 只有启动成功才从 Postmaster 的退出状态取得正常返回码。
+        let mut exit_code = None;
+        if let Some(pg_handle) = pg_process {
+            let failure = match pg_handle.finish_running() {
+                Ok(status) => {
+                    info!(%status, "Postgres exited");
+                    exit_code = status.code();
+                    (!status.success()).then_some("postmaster exit was unsuccessful")
+                }
+                Err(_) => Some("postmaster exit or log completion unconfirmed"),
+            };
+            if let Some(reason) = failure {
+                shutdown_sync_allowed = false;
+                delay_exit = true;
+                error!(reason, "skipping shutdown sync");
+                this.state
+                    .lock()
+                    .unwrap()
+                    .fail_shutdown(&this.state_changed, reason);
+            }
+        }
 
         this.terminate_extension_stats_task();
         this.terminate_lfc_offload_task();
@@ -837,8 +934,21 @@ impl ComputeNode {
             }
         }
 
-        // Reap the postgres process
-        delay_exit |= this.cleanup_after_postgres_exit()?;
+        if shutdown_sync_allowed {
+            match this.cleanup_after_postgres_exit(root_registered) {
+                Ok(delay) => delay_exit |= delay,
+                Err(_) => {
+                    // 不把底层连接串或子进程输出转发到 HTTP。唤醒已受理的终止请求。
+                    error!("shutdown sync unconfirmed");
+                    this.state
+                        .lock()
+                        .unwrap()
+                        .fail_shutdown(&this.state_changed, "shutdown sync unconfirmed");
+                    delay_exit = true;
+                    exit_code = None;
+                }
+            }
+        }
 
         // /terminate returns LSN. If we don't sleep at all, connection will break and we
         // won't get result. If we sleep too much, tests will take significantly longer
@@ -890,12 +1000,11 @@ impl ComputeNode {
     ///
     /// On success:
     /// - status is set to ComputeStatus::Running
-    /// - self.running_postgres is set
+    /// - pg_handle holds the ready Postmaster
     ///
     /// On error:
     /// - status is left in ComputeStatus::Init. The caller is responsible for setting it to Failed
-    /// - if Postgres was started before the fatal error happened, self.running_postgres is
-    ///   set. The caller is responsible for killing it.
+    /// - 派生后立即交给 pg_handle，即使就绪检查失败也由调用方负责收尾。
     ///
     /// Note that this is in the critical path of a compute cold start. Keep this fast.
     /// Try to do things concurrently, to hide the latencies.
@@ -933,6 +1042,7 @@ impl ComputeNode {
             // Hadron: Record postgres start time (used to enforce pg_init_timeout).
             state_guard.pg_start_time.replace(Utc::now());
 
+            state_guard.postmaster_mode = state_guard.pspec.as_ref().map(|p| p.spec.mode);
             state_guard.set_status(ComputeStatus::Init, &self.state_changed);
             compute_state = state_guard.clone()
         }
@@ -1129,9 +1239,9 @@ impl ComputeNode {
 
         ////// START POSTGRES
         let start_time = Utc::now();
-        let pg_process = self.start_postgres(pspec.storage_auth_token.clone())?;
+        let pg_process = pg_handle.insert(self.spawn_postgres(pspec.storage_auth_token.clone())?);
+        pg_process.ready(Path::new(&self.params.pgdata))?;
         let postmaster_pid = pg_process.pid();
-        *pg_handle = Some(pg_process);
 
         // If this is a primary endpoint, perform some post-startup configuration before
         // opening it up for the world.
@@ -1271,13 +1381,55 @@ impl ComputeNode {
         }
     }
 
-    fn cleanup_after_postgres_exit(&self) -> Result<bool> {
-        // Maybe sync safekeepers again, to speed up next startup
-        let compute_state = self.state.lock().unwrap().clone();
-        let pspec = compute_state.pspec.as_ref().expect("spec must be set");
-        let lsn = if matches!(pspec.spec.mode, compute_api::spec::ComputeMode::Primary) {
+    // 先在原状态锁下确认角色，不能从可热更新的 pspec 单独决定跳过主库同步。
+    // 不持锁等待助手，发布回执前在同一锁下再核一次。
+    fn shutdown_spec<'a>(
+        &self,
+        state: &'a ComputeState,
+        root_registered: bool,
+    ) -> Result<&'a ParsedSpec> {
+        let spec = state.pspec.as_ref().context("missing shutdown spec")?;
+        if root_registered
+            || self.frozen_dsg_startup().is_some()
+            || spec.spec.dynamic_shared_buffers.is_some()
+        {
+            anyhow::ensure!(
+                spec.spec.dynamic_shared_buffers.is_some(),
+                "managed shutdown identity lost"
+            );
+            self.verify_dsg_startup(&spec.spec)?;
+            self.verify_dsg_storage(spec)?;
+            state.verify_shutdown_role(
+                state.postmaster_mode.context("missing postmaster role")?,
+                spec.spec.mode,
+            )?;
+        }
+        Ok(spec)
+    }
+
+    fn verify_shutdown_lsn(mode: ComputeMode, lsn: Option<Lsn>) -> Result<()> {
+        // 空时间线的 0/0 是合法启动结果，不能当作已运行主库的最终持久位置。
+        anyhow::ensure!(
+            match mode {
+                ComputeMode::Primary => lsn.is_some_and(Lsn::is_valid),
+                ComputeMode::Replica | ComputeMode::Static(_) => lsn.is_none(),
+            },
+            "managed shutdown WAL position unconfirmed"
+        );
+        Ok(())
+    }
+
+    fn cleanup_after_postgres_exit(&self, root_registered: bool) -> Result<bool> {
+        let (mode, storage_auth_token) = {
+            let state = self.state.lock().unwrap();
+            let pspec = self.shutdown_spec(&state, root_registered)?;
+            (pspec.spec.mode, pspec.storage_auth_token.clone())
+        };
+        let lsn = if mode == ComputeMode::Primary {
+            // 当前数组 Root 保留主进程 Birth，拒绝新的辅助 Begin。
+            // 在创建第二条管道之前失败，不伪造最终 LSN，也不绕过原登记。
+            startup::sync::check_shutdown_helper(root_registered)?;
             info!("syncing safekeepers on shutdown");
-            let storage_auth_token = pspec.storage_auth_token.clone();
             let lsn = self.sync_safekeepers(storage_auth_token)?;
             info!(%lsn, "synced safekeepers");
             Some(lsn)
@@ -1287,19 +1439,18 @@ impl ComputeNode {
         };
 
         let mut state = self.state.lock().unwrap();
+        let current = self.shutdown_spec(&state, root_registered)?;
+        if current.spec.dynamic_shared_buffers.is_some() {
+            anyhow::ensure!(mode == current.spec.mode, "shutdown role changed");
+            Self::verify_shutdown_lsn(mode, lsn)?;
+        }
         state.terminate_flush_lsn = lsn;
 
         let delay_exit = state.status == ComputeStatus::TerminationPendingFast;
         if state.status == ComputeStatus::TerminationPendingFast
             || state.status == ComputeStatus::TerminationPendingImmediate
         {
-            info!(
-                "Changing compute status from {} to {}",
-                state.status,
-                ComputeStatus::Terminated
-            );
-            state.status = ComputeStatus::Terminated;
-            self.state_changed.notify_all();
+            state.set_status(ComputeStatus::Terminated, &self.state_changed);
         }
         drop(state);
 
@@ -1655,7 +1806,10 @@ impl ComputeNode {
 
         // 先完成可失败的命令选择，再创建子进程，显式区分尚无Child的错误边界。
         let mut command = self.postgres_command()?;
-        let original_stderr = self.configure_original_pg_stderr(&mut command)?;
+        let _owner = startup::sync::claim()?;
+        let original_stderr = self
+            .configure_original_pg_stderr(&mut command)
+            .context(startup::LaunchUnconfirmed)?;
         let spawned = command
             .args(["--sync-safekeepers"])
             .env("PGDATA", &self.params.pgdata) // we cannot use -D in this mode
@@ -1667,44 +1821,17 @@ impl ComputeNode {
             .stdout(Stdio::piped())
             .spawn();
         drop(command); // 不能让父Command持write直到EOF。
-        let mut sync_handle = spawned.expect("postgres --sync-safekeepers failed to start");
-        SYNC_SAFEKEEPERS_PID.store(sync_handle.id(), Ordering::SeqCst);
-
-        // `postgres --sync-safekeepers` will print all log output to stderr and
-        // final LSN to stdout. So we leave stdout to collect LSN, while stderr logs
-        // will be collected in a child thread.
-        let logs_handle = if let Some(stderr) = original_stderr {
-            crate::pg_helpers::handle_original_postgres_logs(stderr)
-        } else {
-            handle_postgres_logs(sync_handle.stderr.take().expect("stderr should be captured"))
-        };
-
-        let sync_output = sync_handle
-            .wait_with_output()
-            .expect("postgres --sync-safekeepers failed");
-        SYNC_SAFEKEEPERS_PID.store(0, Ordering::SeqCst);
-
-        // Process has exited, so we can join the logs thread.
-        let _ = tokio::runtime::Handle::current()
-            .block_on(logs_handle)
-            .map_err(|e| tracing::error!("log task panicked: {:?}", e));
-
-        if !sync_output.status.success() {
-            anyhow::bail!(
-                "postgres --sync-safekeepers exited with non-zero status: {}. stdout: {}",
-                sync_output.status,
-                String::from_utf8(sync_output.stdout)
-                    .expect("postgres --sync-safekeepers exited, and stdout is not utf-8"),
-            );
-        }
+        // 配置成功后 Root 可能仍持登记，spawn 错误不能当成可安全重试。
+        let child = spawned
+            .context("cannot start safekeeper sync")
+            .context(startup::LaunchUnconfirmed)?;
+        let lsn = startup::sync::run(child, original_stderr, &SYNC_SAFEKEEPERS_PID)?;
 
         self.state.lock().unwrap().metrics.sync_safekeepers_ms = Utc::now()
             .signed_duration_since(start_time)
             .to_std()
             .unwrap()
             .as_millis() as u64;
-
-        let lsn = Lsn::from_str(String::from_utf8(sync_output.stdout)?.trim())?;
 
         Ok(lsn)
     }
@@ -1721,6 +1848,7 @@ impl ComputeNode {
                     }
                     return result;
                 }
+                Err(e) if e.is::<startup::LaunchUnconfirmed>() => return result,
                 Err(e) if attempts < max_retries => {
                     tracing::info!(
                         "sync_safekeepers failed, will retry (attempt {attempts}): {e:#}"
@@ -1906,8 +2034,7 @@ impl ComputeNode {
         info!("prewarming VM memory");
 
         // Create pgdata
-        let pgdata = &format!("{}.warmup", self.params.pgdata);
-        create_pgdata(pgdata)?;
+        let pgdata = &startup::prewarm_data(&self.params.pgdata)?;
 
         // Run initdb to completion
         info!("running initdb");
@@ -1915,10 +2042,11 @@ impl ComputeNode {
             .parent()
             .unwrap()
             .join("initdb");
-        Command::new(initdb_bin)
+        let initdb = Command::new(initdb_bin)
             .args(["--pgdata", pgdata])
             .output()
-            .expect("cannot start initdb process");
+            .context("cannot start initdb process")?;
+        anyhow::ensure!(initdb.status.success(), "prewarm initdb failed: {}", initdb.status);
 
         // Write conf
         use std::io::Write;
@@ -1931,21 +2059,11 @@ impl ComputeNode {
         // Start postgres
         info!("starting postgres");
         let mut command = self.postgres_command()?;
-        let mut pg = command
+        let pg = command
             .args(["-D", pgdata])
             .spawn()
-            .expect("cannot start postgres process");
-
-        // Stop it when it's ready
-        info!("waiting for postgres");
-        wait_for_postgres(&mut pg, Path::new(pgdata))?;
-        // SIGQUIT orders postgres to exit immediately. We don't want to SIGKILL
-        // it to avoid orphaned processes prowling around while datadir is
-        // wiped.
-        let pm_pid = Pid::from_raw(pg.id() as i32);
-        kill(pm_pid, Signal::SIGQUIT)?;
-        info!("sent SIGQUIT signal");
-        pg.wait()?;
+            .context("cannot start postgres process")?;
+        startup::prewarm(pg, Path::new(pgdata))?;
         info!("done prewarming vm memory");
 
         // clean up
@@ -1959,8 +2077,86 @@ impl ComputeNode {
     /// Returns a handle to the child process and a handle to the logs thread.
     #[instrument(skip_all)]
     pub fn start_postgres(&self, storage_auth_token: Option<String>) -> Result<PostgresHandle> {
-        let pgdata_path = Path::new(&self.params.pgdata);
+        // 独立调用者没有 run 的外层句柄，失败时在此处执行同一收尾。
+        let pg = self.spawn_postgres(storage_auth_token)?;
+        self.confirm_postmaster(pg)
+    }
 
+    fn confirm_postmaster(&self, mut pg: PostgresHandle) -> Result<PostgresHandle> {
+        if let Err(error) = pg.ready(Path::new(&self.params.pgdata)) {
+            if let Err(reason) = pg.finish_failed() {
+                error!(%reason, "postmaster startup cleanup unconfirmed");
+            }
+            return Err(error);
+        }
+        Ok(pg)
+    }
+
+    fn postmaster_arguments(&self) -> Result<Vec<String>> {
+        let pgdata_path = Path::new(&self.params.pgdata);
+        // Run postgres as a child process.
+        // 固定安全bootstrap通过命令行传给Postmaster；优先于auto.conf和任何
+        // include，且同一Postmaster内部重建共享内存时继续保留这些启动参数。
+        let mut dsg_arguments = vec!["-D".to_owned(), self.params.pgdata.to_string()];
+        {
+            let state = self.state.lock().unwrap();
+            self.verify_dsg_startup(&state.pspec.as_ref().unwrap().spec)?;
+            self.verify_dsg_storage(state.pspec.as_ref().unwrap())?;
+            if let Some(dsg) = &state.pspec.as_ref().unwrap().spec.dynamic_shared_buffers {
+                if let Some(policy) = dsg.admission_policy_argument() {
+                    dsg_arguments.extend(["-c".to_owned(), policy.to_owned()]);
+                }
+                for (name, value) in dsg.postgres_settings()? {
+                    dsg_arguments.extend(["-c".to_owned(), format!("{name}={value}")]);
+                }
+                for (name, value) in
+                    crate::dsg_hba::startup_settings(pgdata_path, self.management_pg_port())?
+                {
+                    dsg_arguments.extend(["-c".to_owned(), format!("{name}={value}")]);
+                }
+            }
+        }
+        Ok(dsg_arguments)
+    }
+
+    /// 仅供两个真实 HBA 用例使用。测试机没有受管 Guest 的出生记录。
+    /// 仍需同一私有集群、同一启动参数与子进程生命周期，不能用于 Guest 资格。
+    #[cfg(test)]
+    pub(crate) fn start_hba_fixture(
+        &self,
+        pg: &crate::dsg_roles::tests::cluster::Cluster,
+    ) -> Result<PostgresHandle> {
+        let binary = pg.bin.join("postgres");
+        anyhow::ensure!(
+            self.frozen_dsg_startup().is_some()
+                && !self.params.lakebase_mode
+                && pg.data == Path::new(&self.params.pgdata)
+                && binary == Path::new(&self.params.pgbin)
+                && pg.bin.is_absolute()
+                && !pg.data.join("postmaster.pid").try_exists()?,
+            "HBA fixture requires the stopped original test cluster"
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.start_postgres(None)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // 先证明正式入口仍拒绝非生产位置。生产命令和 Root 日志协议没有测试分支。
+            anyhow::ensure!(
+                crate::dsg_launch::linux_postgres_command(&self.params.pgbin).is_err()
+                    && self.postgres_command().is_err(),
+                "production launch must reject the fixture path"
+            );
+            let spawned = Command::new(binary)
+                .args(self.postmaster_arguments()?)
+                .stderr(Stdio::piped())
+                .spawn();
+            self.confirm_postmaster(Self::track_postmaster(spawned, None)?)
+        }
+    }
+
+    fn spawn_postgres(&self, storage_auth_token: Option<String>) -> Result<PostgresHandle> {
         let env_vars: Vec<(String, String)> = if self.params.lakebase_mode {
             let databricks_env_vars = {
                 let state = self.state.lock().unwrap();
@@ -1987,71 +2183,45 @@ impl ComputeNode {
             vec![]
         };
 
-        // Run postgres as a child process.
-        // 固定安全bootstrap通过命令行传给Postmaster；优先于auto.conf和任何
-        // include，且同一Postmaster内部重建共享内存时继续保留这些启动参数。
-        let mut dsg_arguments = Vec::new();
-        {
-            let state = self.state.lock().unwrap();
-            self.verify_dsg_startup(&state.pspec.as_ref().unwrap().spec)?;
-            self.verify_dsg_storage(state.pspec.as_ref().unwrap())?;
-            if let Some(dsg) = &state.pspec.as_ref().unwrap().spec.dynamic_shared_buffers {
-                if let Some(policy) = dsg.admission_policy_argument() {
-                    dsg_arguments.extend(["-c".to_owned(), policy.to_owned()]);
-                }
-                for (name, value) in dsg.postgres_settings()? {
-                    dsg_arguments.extend(["-c".to_owned(), format!("{name}={value}")]);
-                }
-                for (name, value) in
-                    crate::dsg_hba::startup_settings(pgdata_path, self.management_pg_port())?
-                {
-                    dsg_arguments.extend(["-c".to_owned(), format!("{name}={value}")]);
-                }
-            }
-        }
+        let dsg_arguments = self.postmaster_arguments()?;
         let mut command = self.postgres_command()?;
-        let original_stderr = self.configure_original_pg_stderr(&mut command)?;
-        let spawned = command
-            .args(["-D", &self.params.pgdata])
-            .args(dsg_arguments)
-            .envs(env_vars)
-            .spawn();
+        let original_stderr = self
+            .configure_original_pg_stderr(&mut command)
+            .context(startup::LaunchUnconfirmed)?;
+        let spawned = command.args(dsg_arguments).envs(env_vars).spawn();
         drop(command); // Root仍持自己的write，原NativeFinal后才释放。
-        let mut pg = spawned.expect("cannot start postgres process");
-        PG_PID.store(pg.id(), Ordering::SeqCst);
-
-        // Start a task to collect logs from stderr.
-        let logs_handle = if let Some(stderr) = original_stderr {
-            crate::pg_helpers::handle_original_postgres_logs(stderr)
-        } else {
-            handle_postgres_logs(pg.stderr.take().expect("stderr should be captured"))
-        };
-
-        wait_for_postgres(&mut pg, pgdata_path)?;
-
-        Ok(PostgresHandle {
-            postgres: pg,
-            log_collector: logs_handle,
-        })
+        Self::track_postmaster(spawned, original_stderr)
     }
 
-    /// Wait for the child Postgres process forever. In this state Ctrl+C will
-    /// propagate to Postgres and it will be shut down as well.
-    fn wait_postgres(&self, mut pg_handle: PostgresHandle) -> std::process::ExitStatus {
-        info!(postmaster_pid = %pg_handle.postgres.id(), "Waiting for Postgres to exit");
-
-        let ecode = pg_handle
-            .postgres
-            .wait()
-            .expect("failed to start waiting on Postgres process");
-        PG_PID.store(0, Ordering::SeqCst);
-
-        // Process has exited. Wait for the log collecting task to finish.
-        let _ = tokio::runtime::Handle::current()
-            .block_on(pg_handle.log_collector)
-            .map_err(|e| tracing::error!("log task panicked: {:?}", e));
-
-        ecode
+    fn track_postmaster(
+        spawned: std::io::Result<std::process::Child>,
+        original_stderr: Option<std::fs::File>,
+    ) -> Result<PostgresHandle> {
+        let pg = spawned
+            .context("cannot start postgres process")
+            .context(startup::LaunchUnconfirmed)?;
+        let mut postgres = startup::Postmaster::new(pg, Some(&PG_PID));
+        let root_registered = original_stderr.is_some();
+        let (stop_logs, log_collector) = if let Some(stderr) = original_stderr {
+            let stop = CancellationToken::new();
+            let logs = crate::pg_helpers::handle_original_postgres_logs_until(stderr, stop.clone());
+            (Some(stop), logs)
+        } else if let Some(stderr) = postgres.take_stderr() {
+            let stop = CancellationToken::new();
+            let logs = handle_postgres_logs_until(stderr, stop.clone());
+            (Some(stop), logs)
+        } else {
+            if let Err(reason) = postgres.stop() {
+                error!(%reason, "startup without stderr, postmaster cleanup unconfirmed");
+            }
+            return Err(anyhow::anyhow!("postmaster stderr absent")).context(startup::LaunchUnconfirmed);
+        };
+        Ok(PostgresHandle {
+            postgres,
+            root_registered,
+            stop_logs,
+            log_collector,
+        })
     }
 
     /// Do post configuration of the already started Postgres. This function spawns a background task to
@@ -2378,6 +2548,7 @@ impl ComputeNode {
         ];
 
         let mut state = self.state.lock().expect("state lock poisoned");
+        anyhow::ensure!(!state.exiting_after_failure, "compute exiting after failure");
         if states_allowing_configuration_refresh.contains(&state.status) {
             state.set_status(ComputeStatus::RefreshConfigurationPending, &self.state_changed);
             Ok(())
@@ -3288,12 +3459,14 @@ pub async fn installed_extensions(conf: tokio_postgres::Config) -> Result<()> {
 }
 
 pub fn forward_termination_signal(dev_mode: bool) {
-    let ss_pid = SYNC_SAFEKEEPERS_PID.load(Ordering::SeqCst);
-    if ss_pid != 0 {
-        let ss_pid = nix::unistd::Pid::from_raw(ss_pid as i32);
-        kill(ss_pid, Signal::SIGTERM).ok();
-    }
+    startup::sync::terminate(&SYNC_SAFEKEEPERS_PID);
+    forward_postmaster_termination(dev_mode);
+}
 
+// HTTP termination is admitted only for a registered postmaster. It must never
+// interrupt a final sync helper started after PostgreSQL exited. Host signals
+// still interrupt an in-flight helper through forward_termination_signal.
+pub(crate) fn forward_postmaster_termination(dev_mode: bool) {
     if !dev_mode {
         //  Terminate pgbouncer with SIGKILL
         match pid_file::read(PGBOUNCER_PIDFILE.into()) {
@@ -3349,14 +3522,8 @@ pub fn forward_termination_signal(dev_mode: bool) {
         info!("Skipping pgbouncer and local_proxy termination because in dev mode");
     }
 
-    let pg_pid = PG_PID.load(Ordering::SeqCst);
-    if pg_pid != 0 {
-        let pg_pid = nix::unistd::Pid::from_raw(pg_pid as i32);
-        // Use 'fast' shutdown (SIGINT) because it also creates a shutdown checkpoint, which is important for
-        // ROs to get a list of running xacts faster instead of going through the CLOG.
-        // See https://www.postgresql.org/docs/current/server-shutdown.html for the list of modes and signals.
-        kill(pg_pid, Signal::SIGINT).ok();
-    }
+    // 仍用 SIGINT 快速关闭并保留检查点。发送与原 Child 的回收互斥。
+    startup::forward(&PG_PID);
 }
 
 // helper trait to call JoinSet::spawn_blocking(f), but propagates the current

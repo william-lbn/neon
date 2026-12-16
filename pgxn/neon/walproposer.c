@@ -41,6 +41,7 @@
 #include "libpq/pqformat.h"
 #include "neon.h"
 #include "walproposer.h"
+#include "walproposer_sync.h"
 #include "neon_utils.h"
 
 /* Prototypes for private functions */
@@ -360,6 +361,11 @@ ShutdownConnection(Safekeeper *sk)
 {
 	sk->state = SS_OFFLINE;
 	sk->streamingAt = InvalidXLogRecPtr;
+	if (sk->wp->config->syncSafekeepers)
+	{
+		/* A reconnect must earn its ACK again, even at the same endpoint. */
+		SyncForgetConnection(sk->wp, sk);
+	}
 
 	/* BEGIN_HADRON */
 	sk->wp->api.update_safekeeper_status_for_metrics(sk->wp, sk->index, 0);
@@ -932,6 +938,21 @@ RecvAcceptorGreeting(Safekeeper *sk)
 	if (!AsyncReadMessage(sk, (AcceptorProposerMessage *) &sk->greetResponse))
 		return;
 
+	if (wp->config->syncSafekeepers)
+	{
+		const MembershipConfiguration *conf = &sk->greetResponse.mconf;
+
+		/* Validate identities before counting votes or committing any WAL. */
+		if (!SyncUniqueEndpoint(wp, sk))
+			wp_log(FATAL, "duplicate safekeeper identity during sync");
+		if (conf->generation != INVALID_GENERATION &&
+			(!SyncValidMemberSet(&conf->members) ||
+			 (conf->new_members.len && !SyncValidMemberSet(&conf->new_members))))
+			wp_log(FATAL, "invalid safekeeper membership during sync");
+		if (SyncConflicts(&wp->mconf, conf))
+			wp_log(FATAL, "conflicting membership for one generation during sync");
+	}
+
 	mconf_toml = MembershipConfigurationToString(&sk->greetResponse.mconf);
 	wp_log(LOG, "received AcceptorGreeting from safekeeper %s:%s, node_id = %lu, mconf = %s, term=" UINT64_FORMAT,
 		   sk->host, sk->port, sk->greetResponse.nodeId, mconf_toml, sk->greetResponse.term);
@@ -1083,6 +1104,10 @@ RecvVoteResponse(Safekeeper *sk)
 			   sk->host, sk->port,
 			   sk->voteResponse.term, wp->propTerm);
 	}
+	if (wp->config->syncSafekeepers &&
+		(sk->voteResponse.generation != wp->mconf.generation ||
+		 sk->voteResponse.term != wp->propTerm))
+		wp_log(FATAL, "unexpected vote generation or term during sync");
 	Assert(sk->voteResponse.term == wp->propTerm);
 
 	/* ready for elected message */
@@ -1257,12 +1282,11 @@ HandleElectedProposer(WalProposer *wp)
 		wp_log(FATAL, "failed to download WAL for logical replicaiton");
 	}
 
-	if (wp->truncateLsn == wp->propTermStartLsn && wp->config->syncSafekeepers)
-	{
-		/* Sync is not needed: just exit */
-		wp->api.finish_sync_safekeepers(wp, wp->propTermStartLsn);
-		/* unreachable */
-	}
+	/*
+	 * The largest peer horizon in the votes is not a quorum of persisted
+	 * commit positions. Even at that horizon, announce this nonempty term
+	 * and wait for AppendResponses. ProcessPropStartPos handles empty WAL.
+	 */
 
 	for (int i = 0; i < wp->n_safekeepers; i++)
 	{
@@ -1816,6 +1840,9 @@ RecvAppendResponses(Safekeeper *sk)
 				   sk->appendResponse.generation, wp->mconf.generation);
 		}
 
+		if (wp->config->syncSafekeepers && sk->appendResponse.term < wp->propTerm)
+			wp_log(FATAL, "stale append response term during sync");
+
 		if (sk->appendResponse.term > wp->propTerm)
 		{
 			/*
@@ -2144,34 +2171,13 @@ HandleSafekeeperResponse(WalProposer *wp, Safekeeper *fromsk)
 	 */
 	if (wp->config->syncSafekeepers)
 	{
-		for (int i = 0; i < wp->n_safekeepers; i++)
-		{
-			Safekeeper *sk = &wp->safekeeper[i];
-			bool		synced = sk->appendResponse.commitLsn >= wp->propTermStartLsn;
+		if (!SyncQuorumRecorded(wp, newCommitLsn))
+			return;
 
-			/* alive safekeeper which is not synced yet; wait for it */
-			if (sk->state != SS_OFFLINE && !synced)
-				return;
-		}
-
-		if (newCommitLsn >= wp->propTermStartLsn)
-		{
-			/* A quorum of safekeepers has been synced! */
-
-			/*
-			 * Send empty message to broadcast latest truncateLsn to all
-			 * safekeepers. This helps to finish next sync-safekeepers
-			 * eailier, by skipping recovery step.
-			 *
-			 * We don't need to wait for response because it doesn't affect
-			 * correctness, and TCP should be able to deliver the message to
-			 * safekeepers in case of network working properly.
-			 */
-			BroadcastAppendRequest(wp);
-
-			wp->api.finish_sync_safekeepers(wp, wp->propTermStartLsn);
-			/* unreachable */
-		}
+		/* Preserve the final horizon notification. It is not an ACK. */
+		BroadcastAppendRequest(wp);
+		wp->api.finish_sync_safekeepers(wp, wp->propTermStartLsn);
+		/* unreachable */
 	}
 }
 

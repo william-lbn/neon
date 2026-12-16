@@ -5,8 +5,7 @@ use axum::response::Response;
 use compute_api::requests::ConfigurationRequest;
 use compute_api::responses::{ComputeStatus, ComputeStatusResponse};
 use http::StatusCode;
-use tokio::task;
-use tracing::info;
+use tokio::sync::oneshot::error::RecvError;
 
 use crate::compute::{ComputeNode, ParsedSpec};
 use crate::http::JsonResponse;
@@ -27,12 +26,9 @@ pub(in crate::http) async fn configure(
         Err(e) => return JsonResponse::error(StatusCode::BAD_REQUEST, e),
     };
 
-    // XXX: wrap state update under lock in a code block. Otherwise, we will try
-    // to `Send` `mut state` into the spawned thread bellow, which will cause
-    // the following rustc error:
-    //
-    // error: future cannot be sent between threads safely
-    {
+    // The mutex covers admission, spec replacement, and reply registration.
+    // Release it before awaiting the outcome, even if the caller disconnects.
+    let completed = {
         let mut state = compute.state.lock().unwrap();
         if !matches!(state.status, ComputeStatus::Empty | ComputeStatus::Running) {
             return JsonResponse::invalid_status(state.status);
@@ -68,44 +64,138 @@ pub(in crate::http) async fn configure(
             state.replace_spec(pspec);
         }
 
-        state.set_status(ComputeStatus::ConfigurationPending, &compute.state_changed);
-        drop(state);
-    }
+        state.begin_configuration(&compute.state_changed)
+    };
 
-    // Spawn a blocking thread to wait for compute to become Running. This is
-    // needed to not block the main pool of workers and to be able to serve
-    // other requests while some particular request is waiting for compute to
-    // finish configuration.
-    let c = compute.clone();
-    let completed = task::spawn_blocking(move || {
-        let mut state = c.state.lock().unwrap();
-        while state.status != ComputeStatus::Running {
-            state = c.state_changed.wait(state).unwrap();
-            info!(
-                "waiting for compute to become {}, current status: {}",
-                ComputeStatus::Running,
-                state.status
-            );
+    configuration_response(completed.await)
+}
 
-            if state.status == ComputeStatus::Failed {
-                let err = state.error.as_ref().map_or("unknown error", |x| x);
-                let msg = format!("compute configuration failed: {err:?}");
-                return Err(msg);
-            }
+fn configuration_response(outcome: Result<ComputeStatusResponse, RecvError>) -> Response {
+    match outcome {
+        Ok(body) if body.status == ComputeStatus::Running => {
+            JsonResponse::success(StatusCode::OK, body)
         }
+        Ok(body) if body.status == ComputeStatus::Failed => {
+            let err = body.error.as_deref().unwrap_or("unknown error");
+            JsonResponse::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("compute configuration failed: {err:?}"),
+            )
+        }
+        Ok(body) => JsonResponse::invalid_status(body.status),
+        Err(_) => JsonResponse::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "compute configuration ended without a result",
+        ),
+    }
+}
 
-        Ok(())
-    })
-    .await
-    .unwrap();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute::ComputeState;
+    use std::sync::Condvar;
+    use tokio::sync::oneshot::error::TryRecvError;
 
-    if let Err(e) = completed {
-        return JsonResponse::error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    #[test]
+    fn failure_before_first_poll_is_retained() {
+        let changed = Condvar::new();
+        let mut state = ComputeState::new();
+        let mut reply = state.begin_configuration(&changed);
+        state.set_status(ComputeStatus::Init, &changed);
+        state.set_failed_status(anyhow::anyhow!("startup failed"), &changed);
+        // A refresh can be accepted from Failed before the handler is polled.
+        state.set_status(ComputeStatus::RefreshConfigurationPending, &changed);
+        state.set_status(ComputeStatus::Running, &changed);
+        let failed = reply.try_recv().unwrap();
+        assert_eq!(failed.status, ComputeStatus::Failed);
+        assert!(failed.error.unwrap().contains("startup failed"));
     }
 
-    // Return current compute state if everything went well.
-    let state = compute.state.lock().unwrap().clone();
-    let body = ComputeStatusResponse::from(&state);
+    #[test]
+    fn failed_online_reconfigure_without_details_returns_error() {
+        let changed = Condvar::new();
+        let mut state = ComputeState::new();
+        state.set_status(ComputeStatus::Running, &changed);
+        let mut reply = state.begin_configuration(&changed);
+        state.set_status(ComputeStatus::Configuration, &changed);
+        // The online configurator publishes Failed without an anyhow error.
+        state.set_status(ComputeStatus::Failed, &changed);
+        let outcome = reply.try_recv().unwrap();
+        assert_eq!(outcome.status, ComputeStatus::Failed);
+        assert!(outcome.error.is_none());
+        assert_eq!(
+            configuration_response(Ok(outcome)).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 
-    JsonResponse::success(StatusCode::OK, body)
+    #[test]
+    fn successive_requests_cannot_consume_each_others_reply() {
+        let changed = Condvar::new();
+        let mut state = ComputeState::new();
+        let mut first = state.begin_configuration(&changed);
+        state.set_status(ComputeStatus::Running, &changed);
+        let mut second = state.begin_configuration(&changed);
+        state.set_status(ComputeStatus::Configuration, &changed);
+        state.set_failed_status(anyhow::anyhow!("second failed"), &changed);
+        assert_eq!(second.try_recv().unwrap().status, ComputeStatus::Failed);
+        let success = first.try_recv().unwrap();
+        assert_eq!(success.status, ComputeStatus::Running);
+        assert!(success.error.is_none());
+    }
+
+    #[test]
+    fn only_terminal_status_can_complete_configuration() {
+        let changed = Condvar::new();
+        for next in [ComputeStatus::Init, ComputeStatus::Configuration] {
+            let mut state = ComputeState::new();
+            let mut reply = state.begin_configuration(&changed);
+            assert_eq!(state.status, ComputeStatus::ConfigurationPending);
+            assert!(matches!(reply.try_recv(), Err(TryRecvError::Empty)));
+            changed.notify_all();
+            state.set_status(next, &changed);
+            assert!(matches!(reply.try_recv(), Err(TryRecvError::Empty)));
+            state.set_status(ComputeStatus::Running, &changed);
+            assert_eq!(reply.try_recv().unwrap().status, ComputeStatus::Running);
+        }
+    }
+
+    #[test]
+    fn detached_snapshot_has_no_reply_authority() {
+        let changed = Condvar::new();
+        let mut state = ComputeState::new();
+        let mut reply = state.begin_configuration(&changed);
+        let mut snapshot = state.clone();
+        snapshot.set_status(ComputeStatus::Running, &changed);
+        assert!(matches!(reply.try_recv(), Err(TryRecvError::Empty)));
+        drop(state);
+        assert!(matches!(reply.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn abandoned_request_does_not_cancel_compute_or_poison_reconfigure() {
+        let changed = Condvar::new();
+        let mut state = ComputeState::new();
+        drop(state.begin_configuration(&changed));
+        state.set_status(ComputeStatus::Running, &changed);
+        let mut reply = state.begin_configuration(&changed);
+        state.set_status(ComputeStatus::Running, &changed);
+        assert_eq!(reply.try_recv().unwrap().status, ComputeStatus::Running);
+    }
+
+    #[test]
+    fn shutdown_does_not_report_success() {
+        let changed = Condvar::new();
+        for status in [
+            ComputeStatus::TerminationPendingFast,
+            ComputeStatus::TerminationPendingImmediate,
+            ComputeStatus::Terminated,
+        ] {
+            let mut state = ComputeState::new();
+            let mut reply = state.begin_configuration(&changed);
+            state.set_status(status, &changed);
+            assert_eq!(reply.try_recv().unwrap().status, status);
+        }
+    }
 }

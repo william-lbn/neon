@@ -44,7 +44,7 @@ def validate_current_execution(tag):
 def load_images(directory):
     images = {}
     for path in sorted(pathlib.Path(directory).rglob("*.json")):
-        item = json.loads(path.read_text())
+        item = json.loads(path.read_text(), object_pairs_hook=normal_release.unique_object)
         if not isinstance(item, dict) or item.get("kind") != "runtime":
             continue
         name = item["image"].split("/")[-1].split(":")[0]
@@ -304,6 +304,7 @@ def main():
     record.add_argument("--arch", choices=["amd64", "arm64"], default=os.environ.get("ARCH", "amd64"))
     record.add_argument("--vm-disk", type=pathlib.Path, help="QCOW2 extracted from the published OCI digest")
     record.add_argument("--vm-input-images", type=pathlib.Path, help="Same-run image records used by the builder")
+    record.add_argument("--normal-base-sources", type=pathlib.Path, help="Pinned carrier, Compute and Daemon used by the normal base")
     record.add_argument("--normal-guest", type=pathlib.Path, help="Completed normal Guest assembly directory with original OCI/readback files")
     lookup = sub.add_parser("lookup")
     lookup.add_argument("--directory", default="artifacts")
@@ -317,6 +318,8 @@ def main():
     manifest.add_argument("--channel", choices=["legacy", "dsga"], default="legacy")
     manifest.add_argument("--capabilities")
     manifest.add_argument("--native-receipts")
+    manifest.add_argument("--expected-normal-guest", choices=["true", "false"])
+    manifest.add_argument("--guest-evidence-root", type=pathlib.Path)
     args = parser.parse_args()
     if args.command == "record":
         if not DIGEST.fullmatch(args.digest):
@@ -331,6 +334,16 @@ def main():
                 "digest": args.digest, "source_repository": "william-lbn/neon",
                 "architecture": f"linux/{args.arch}", "execution": execution,
                 "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()}
+        # 只对本次正式普通页基底附上原始输入。不可借用其他版本或其他镜像的回执。
+        if execution is not None and args.name in {"normal-guest-base-v17", "normal-guest-base-v18"}:
+            raw = args.normal_base_sources
+            if raw is None or raw.is_symlink() or not raw.is_file():
+                raise ValueError("Missing original normal base image sources")
+            sources = normal_release.document(raw.read_bytes().decode("utf-8"))
+            item["base_sources"] = normal_release.base_sources(
+                sources, args.name.removeprefix("normal-guest-base-"), LOCK["registry"])
+        elif args.normal_base_sources is not None:
+            raise ValueError("Base image sources require a normal Guest base release")
         needs_vm_disk = execution is not None and args.name.startswith("vm-compute-node-")
         if needs_vm_disk:
             if args.vm_disk is None or args.vm_input_images is None:
@@ -367,7 +380,13 @@ def main():
     native_receipts = load_native_receipts(args.native_receipts) if args.native_receipts else None
     if args.channel == "dsga":
         validate_current_execution(args.tag)
+        if args.expected_normal_guest is None or args.guest_evidence_root is None:
+            parser.error("DSGA requires an explicit Guest intent and evidence root")
+    elif args.expected_normal_guest is not None or args.guest_evidence_root is not None:
+        parser.error("Guest release evidence is only valid for DSGA")
     output = make_manifest(images, LOCK, args.tag, args.arch, neon_commit, verification_commit, args.channel, capabilities, native_receipts)
+    if args.channel == "dsga":
+        normal_release.verify_guest_intent(output, args.expected_normal_guest == "true", args.guest_evidence_root)
     pathlib.Path(args.output).write_text(json.dumps(output, indent=2) + "\n")
     print(f"Verified complete distribution: {len(images)} images; channel={args.channel}")
 

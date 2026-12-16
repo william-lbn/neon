@@ -46,3 +46,7 @@ observer_cpu_overhead_ratio = baseline.每成功SQL的CPU / observer_off.每成�
 SQL 成功率/P99 的 samples 是 treatment SQL 尝试总数；两个 ratio 的 samples 是独立配对数；grow/shrink 的 samples 是对应动作总数。外层 metrics / samples 必须与重算结果一致。既有硬断言和精确 distribution 原文字节 SHA 仍须通过。
 
 此验证器核对测量合同及摘要一致性，不认证人为输入的真实性。最终验收仍须保留可信采集来源、原始分布、置信分析、失败分类、实际 normal/VM/Host 与数据/WAL 事实。单元夹具的 CALIBRATED 和数字仅用于测试，不能授予任何生产资格。
+
+## 独立性和临界值
+
+独立性按原 vm_uid、compute_instance_id、pg_boot_id 三元组跨版本核对。同一三元组只能贡献一个配对。不同实例可以使用相同的局部 boot 名。调用方上报摘要与窗口重算值都必须满足门槛，近似比较仅用于核对报告精度。策略与原始测量 JSON 小数必须能按十进制数值往返现有浮点接口，无法保留数值时拒绝，发行清单原始字节校验不变。对比率按已解析数值的十进制表示做分数运算，避免除法和相减的中间舍入把达标边界判错。输出保留原有 JSON 结构，以实际重算值报告指标。不替代来源证明、真实双版测量或门槛标定。

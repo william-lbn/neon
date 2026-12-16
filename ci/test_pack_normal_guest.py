@@ -106,6 +106,61 @@ class PackNormalGuestTests(unittest.TestCase):
         image = {"os": "linux", "architecture": "amd64", "config": {"Labels": labels}}
         return self.inputs | {"base_image": reference}, postgres, ordinary, manifest, config_digest, image
 
+    def base_sources(self, major=17):
+        registry = packer.release.LOCK["registry"]
+        return {"compute": registry + "/compute-node-v" + str(major) + "@sha256:" + "a" * 64,
+                "daemon": registry + "/neonvm-daemon@sha256:" + "b" * 64,
+                "carrier": registry + "/carrier-" + str(major) + "@sha256:" + "c" * 64}
+
+    def test_base_sources_input_shape_and_version(self):
+        # 原内部输入仍可读取。显式提供来源时不得混入另一主版本、tag 或缺失的摘要。
+        for major in (17, 18):
+            sources = self.base_sources(major)
+            self.write_inputs(postgres_major=major, base_sources=sources)
+            self.assertEqual(packer.read_inputs(self.input_path)["base_sources"], sources)
+            for bad in [None, [], {}, dict(sources, unknown=""), dict(sources, daemon=sources["compute"]),
+                        dict(sources, compute=self.base_sources(35 - major)["compute"]),
+                        dict(sources, carrier=sources["carrier"].split("@")[0] + ":latest"),
+                        dict(sources, carrier=sources["compute"]),
+                        dict(sources, carrier=sources["carrier"][:-64] + sources["compute"][-64:]),
+                        dict(sources, daemon=sources["daemon"][:-64] + sources["compute"][-64:]),
+                        dict(sources, carrier=sources["carrier"] + "\n"),
+                        dict(sources, daemon=sources["daemon"][:-64] + "0" * 64)]:
+                with self.subTest(major=major, bad=bad):
+                    self.write_inputs(postgres_major=major, base_sources=bad)
+                    with self.assertRaises(ValueError):
+                        packer.read_inputs(self.input_path)
+
+    def test_base_sources_carrier_name_matches_oci_components(self):
+        sources = self.base_sources()
+        for name in ("carrier--17", "carrier__17", "carrier-17.4"):
+            candidate = sources | {"carrier": sources["carrier"].replace("carrier-17", name)}
+            self.write_inputs(base_sources=candidate)
+            self.assertEqual(packer.read_inputs(self.input_path)["base_sources"], candidate)
+
+    def test_base_sources_preserved_in_config_readback(self):
+        inputs, postgres, ordinary, manifest, _, image = self.base_provenance_fixture()
+        sources = self.base_sources()
+        inputs["base_sources"] = sources
+        labels = image["config"]["Labels"]
+        labels.update({"io.neon.guest." + k: v for k, v in sources.items()})
+        with patch.object(packer.subprocess, "check_output", side_effect=[manifest, json.dumps(image).encode()]):
+            proof = packer.verify_base_provenance(inputs, postgres, ordinary)
+        self.assertEqual(proof["labels"], labels)
+        for role in sources:
+            key = "io.neon.guest." + role
+            for change in ("missing", "other"):
+                with self.subTest(role=role, change=change):
+                    altered = dict(labels)
+                    if change == "missing":
+                        altered.pop(key)
+                    else:
+                        altered[key] = sources[role][:-64] + "e" * 64
+                    wrong = image | {"config": {"Labels": altered}}
+                    with patch.object(packer.subprocess, "check_output", side_effect=[manifest, json.dumps(wrong).encode()]):
+                        with self.assertRaisesRegex(ValueError, "source labels differ"):
+                            packer.verify_base_provenance(inputs, postgres, ordinary)
+
     def test_base_manifest_binds_provenance_to_amd64_configuration(self):
         inputs, postgres, ordinary, manifest, config_digest, image = self.base_provenance_fixture()
         with patch.object(packer.subprocess, "check_output", side_effect=[manifest, json.dumps(image).encode()]):
@@ -148,6 +203,196 @@ class PackNormalGuestTests(unittest.TestCase):
                 with patch.object(packer.subprocess, "check_output", side_effect=[manifest, json.dumps(stale).encode()]):
                     with self.assertRaisesRegex(ValueError, "source labels differ"):
                         packer.verify_base_provenance(inputs, postgres, ordinary)
+
+    def test_release_retains_local_evidence_and_rejects_incomplete_inputs(self):
+        # 仅执行独立的本地留存片段，不构建、不登录、不推送。测试原输入移出后链接仍有效。
+        release_script = Path(packer.__file__).with_name("build-normal-guest-release.sh").read_text()
+        begin = release_script.index('evidence="$stage/publish/evidence"')
+        script = release_script[begin:release_script.index('mv -T -- "$stage/publish"', begin)]
+        expected = ("base.oci.tar", "base-sources.json", "base-metadata.json", "base-registry-after.json",
+                    "guest-registry-after.json", "assembly/assembly-inputs.json", "assembly/base-provenance.json",
+                    "assembly/assembly-receipt.json", "assembly/ordinary-input-readback.json",
+                    "assembly/normal-readback.json", "assembly/oci-metadata.json", "assembly/native-build.json",
+                    "assembly/dsga-normal-system-source.json", "assembly/guest.oci.tar")
+        for case in ("complete", "missing", "empty", "symlink"):
+            with self.subTest(case=case):
+                stage = self.root / ("pending " + case)
+                (stage / "publish").mkdir(parents=True)
+                (stage / "assembly").mkdir()
+                for name in expected:
+                    (stage / name).write_bytes(name.encode())
+                source = stage / "assembly/native-build.json"
+                if case == "missing":
+                    source.unlink()
+                if case == "empty":
+                    source.write_bytes(b"")
+                if case == "symlink":
+                    source.unlink()
+                    source.symlink_to(stage / "base-sources.json")
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-eu", "-c",
+                                         'stage="$1"\n' + script, "retain", str(stage)], capture_output=True)
+                target = stage / "publish/evidence"
+                if case != "complete":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((target / "SHA256SUMS").exists())
+                    continue
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual({p.name for p in target.iterdir()},
+                                 {Path(s).name for s in expected} | {"SHA256SUMS"})
+                for name in expected:
+                    original = stage / name
+                    saved = target / original.name
+                    self.assertTrue(saved.samefile(original))
+                    original.unlink()
+                    self.assertEqual(saved.read_bytes(), name.encode())
+                subprocess.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"],
+                               cwd=target, check=True)
+
+    def test_failed_assembly_keeps_each_private_attempt(self):
+        output = self.root / "assembly"
+        retained = []
+        for error in (ValueError("readback mismatch"), KeyboardInterrupt(), SystemExit(42)):
+            with self.subTest(error=type(error).__name__), self.assertRaises(type(error)) as raised:
+                with packer.assembly_workspace(output) as (scratch, candidate):
+                    (scratch / "disk").mkdir()
+                    (scratch / "disk/disk.qcow2").write_bytes(b"disk")
+                    (candidate / "guest.oci.tar").write_bytes(b"incomplete")
+                    raise error
+            self.assertIs(raised.exception, error)
+            self.assertFalse(output.exists())
+            self.assertNotIn(scratch, retained)
+            self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
+            retained.append(scratch)
+        with packer.assembly_workspace(output) as (_, candidate):
+            (candidate / "guest.oci.tar").write_bytes(b"checked")
+        for scratch in retained:
+            self.assertEqual((scratch / "disk/disk.qcow2").read_bytes(), b"disk")
+            self.assertEqual((scratch / "candidate/guest.oci.tar").read_bytes(), b"incomplete")
+
+    def test_checked_assembly_moves_once_and_refuses_conflicts(self):
+        output = self.root / "assembly"
+        with packer.assembly_workspace(output) as (scratch, candidate):
+            (scratch / "disk.qcow2").write_bytes(b"disk")
+            (scratch / "builder-input-readback.json").write_bytes(b"private")
+            archive = candidate / "guest.oci.tar"
+            archive.write_bytes(b"checked")
+            inode = archive.stat().st_ino
+            self.assertFalse(output.exists())
+        self.assertEqual(list(self.root.iterdir()), [output])
+        self.assertEqual(list(output.iterdir()), [output / archive.name])
+        self.assertEqual((output / archive.name).stat().st_ino, inode)
+        link = self.root / "link"
+        link.symlink_to(self.root / "unused")
+        for conflict in (output, link):
+            with self.subTest(conflict=conflict.name), self.assertRaises(FileExistsError):
+                with packer.assembly_workspace(conflict):
+                    self.fail("must stop before staging")
+        late = self.root / "late"
+        with self.assertRaises(FileExistsError):
+            with packer.assembly_workspace(late) as (scratch, candidate):
+                (candidate / "guest.oci.tar").write_bytes(b"unpublished")
+                late.mkdir()
+        self.assertEqual(list(late.iterdir()), [])
+        self.assertEqual((candidate / "guest.oci.tar").read_bytes(), b"unpublished")
+
+    def release_attempt(self, output, mode):
+        # 只使用实际目录准备、EXIT 和最终移交段。构建、推送和 docker 操作均不进入测试。
+        source = Path(packer.__file__).with_name("build-normal-guest-release.sh").read_text()
+        setup = source[source.index('[[ ! -e "$output"'):source.index('python3 - "$artifacts"')]
+        publish = source[source.index('mv -T -- "$stage/publish"'):]
+        script = """set -Eeuo pipefail
+output=$1
+artifacts=. autoscaling=. ordinary=.
+""" + setup + """
+printf private > "$stage/inputs.json"
+mkdir -m 0700 -- "$stage/publish"
+mkdir -m 0700 -- "$stage/publish/evidence"
+printf original > "$stage/publish/evidence/guest.oci.tar"
+printf base > "$stage/publish/normal-guest-base-v17.json"
+printf guest > "$stage/publish/vm-compute-node-v17.json"
+case "$2" in fail) exit 39 ;; early) exit 0 ;; esac
+""" + publish
+        return subprocess.run(["bash", "--noprofile", "--norc", "-c", script, "stage", str(output), mode],
+                              cwd=self.root, capture_output=True)
+
+    def test_release_attempt_avoids_public_globs_and_requires_publication(self):
+        for mode in ("complete", "fail", "early"):
+            with self.subTest(mode=mode):
+                parent = self.root / ("output " + mode)
+                output = parent / "normal-v17"
+                result = self.release_attempt(output, mode)
+                self.assertEqual(result.returncode, {"complete": 0, "fail": 39, "early": 1}[mode])
+                visible = list(parent.glob("normal-*/*.json")) + list(parent.glob("*.json"))
+                if mode == "complete":
+                    self.assertEqual(list(parent.iterdir()), [output])
+                    self.assertEqual({p.name for p in visible},
+                                     {"normal-guest-base-v17.json", "vm-compute-node-v17.json"})
+                    self.assertEqual((output / "evidence/guest.oci.tar").read_bytes(), b"original")
+                else:
+                    self.assertEqual(visible, [])
+                    pending = parent / ".normal-v17.pending"
+                    self.assertEqual(list(parent.iterdir()), [pending])
+                    self.assertEqual(pending.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual((pending / "inputs.json").read_bytes(), b"private")
+                    self.assertEqual((pending / "publish/evidence/guest.oci.tar").read_bytes(), b"original")
+                    self.assertNotEqual(self.release_attempt(output, "complete").returncode, 0)
+                    self.assertFalse(output.exists())
+
+    def test_release_attempt_refuses_old_pending_and_dangling_links(self):
+        for name in ("normal-v17.pending", ".normal-v17.pending", "normal-v17"):
+            for linked in (False, True):
+                with self.subTest(name=name, linked=linked):
+                    parent = self.root / (name + str(linked))
+                    parent.mkdir()
+                    conflict = parent / name
+                    if linked:
+                        conflict.symlink_to(parent / "absent")
+                    else:
+                        conflict.mkdir()
+                        (conflict / "prior").write_bytes(b"retain")
+                    result = self.release_attempt(parent / "normal-v17", "complete")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(list(parent.iterdir()), [conflict])
+                    if linked:
+                        self.assertTrue(conflict.is_symlink())
+                    else:
+                        self.assertEqual((conflict / "prior").read_bytes(), b"retain")
+
+    def test_root_bindings_exact_bytes_and_no_overwrite(self):
+        disk, stage = self.root / "disk", self.root / "stage"
+        disk.mkdir()
+        stage.mkdir()
+        native, system = b'{"native":1}', b'{"system":3}\n'
+        (disk / "native-build.json").write_bytes(native)
+        (disk / "dsga-normal-system-source.json").write_bytes(system)
+        receipt = {"native_birth_manifest_sha256": hashlib.sha256(native).hexdigest(),
+                   "system_manifest_sha256": hashlib.sha256(system).hexdigest()}
+        packer.retain_root_bindings(disk, stage, receipt)
+        self.assertEqual((stage / "native-build.json").read_bytes(), native)
+        self.assertEqual((stage / "dsga-normal-system-source.json").read_bytes(), system)
+        with self.assertRaises(FileExistsError):
+            packer.retain_root_bindings(disk, stage, receipt)
+
+    def test_root_bindings_reject_swaps_links_and_newlines(self):
+        native, system = b'{"native":1}', b'{"system":3}\n'
+        receipt = {"native_birth_manifest_sha256": hashlib.sha256(native).hexdigest(),
+                   "system_manifest_sha256": hashlib.sha256(system).hexdigest()}
+        for case in ("swap", "link", "changed", "missing", "empty"):
+            with self.subTest(case=case):
+                disk, stage = self.root / ("disk-" + case), self.root / ("stage-" + case)
+                disk.mkdir()
+                stage.mkdir()
+                source = disk / "native-build.json"
+                other = disk / "dsga-normal-system-source.json"
+                source.write_bytes(system if case == "swap" else native)
+                if case == "link":
+                    target = disk / "other"
+                    target.write_bytes(system)
+                    other.symlink_to(target)
+                elif case != "missing":
+                    other.write_bytes({"swap": native, "changed": system.rstrip(), "empty": b""}[case])
+                with self.assertRaises(ValueError):
+                    packer.retain_root_bindings(disk, stage, receipt)
 
     def test_assembly_receipt_is_bound_to_final_oci_and_root(self):
         inputs = self.inputs

@@ -4,7 +4,7 @@ FROM debian:bookworm-slim@sha256:40b107342c492725bc7aacbe93a49945445191ae364184a
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries \
     && apt-get update && apt-get install -y --no-install-recommends \
-       autoconf automake bison build-essential ca-certificates clang cmake curl flex \
+       autoconf automake bison build-essential ca-certificates clang libclang-dev cmake curl flex \
        git jq libcurl4-openssl-dev libreadline-dev libseccomp-dev libssl-dev libtool \
        libxml2-dev libzstd-dev mold pkg-config python3 unzip wget zlib1g-dev \
     && rm -rf /var/lib/apt/lists/* \

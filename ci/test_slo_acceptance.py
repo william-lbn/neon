@@ -190,3 +190,141 @@ class SloAcceptanceTests(unittest.TestCase):
                 self.policy["measurement_schema_version"] = value
                 with self.assertRaisesRegex(ValueError, "schema version 2"):
                     self.evaluate()
+
+    def test_same_instance_cannot_count_for_two_postgres_majors(self):
+        pairs = self.evidence["measurement_pairs"]
+        for lane in ("observer_off", "baseline", "treatment"):
+            pairs[2][lane]["instance"] = dict(pairs[0][lane]["instance"])
+        with self.assertRaisesRegex(ValueError, "Reused SLO PG boot"):
+            self.evaluate()
+
+    def test_boot_labels_are_local_to_the_original_instance(self):
+        for pair in self.evidence["measurement_pairs"]:
+            for lane in ("observer_off", "baseline", "treatment"):
+                pair[lane]["instance"]["pg_boot_id"] = "first"
+        self.assertEqual(self.evaluate()["measurements"]["independent_boots"], {"17": 2, "18": 2})
+
+    def test_report_rounding_cannot_hide_latency_violation(self):
+        self.policy["metrics"]["sql_p99_ms_max"] = .8
+        self.evidence["measurement_pairs"][0]["treatment"]["sql_p99_ms"] = .8000000001
+        with self.assertRaisesRegex(ValueError, "threshold failed for sql_p99_ms"):
+            self.evaluate()
+
+    def test_report_rounding_cannot_hide_resize_violation(self):
+        policy, evidence = self.policy, self.evidence
+        for kind in ("grow", "shrink"):
+            with self.subTest(kind=kind):
+                self.policy = copy.deepcopy(policy)
+                self.evidence = copy.deepcopy(evidence)
+                self.policy["metrics"][kind + "_duration_ms_max"] = .8
+                self.evidence["measurement_pairs"][0]["treatment"][kind + "_durations_ms"][0] = .8000000001
+                with self.assertRaisesRegex(ValueError, "threshold failed for " + kind):
+                    self.evaluate()
+
+    def test_success_ratio_checks_the_measured_fraction(self):
+        # One failed SQL out of two billion still fails a policy requiring all successes.
+        row = self.evidence["measurement_pairs"][0]["treatment"]
+        row.update(sql_attempts=2_000_000_000, sql_successes=1_999_999_999)
+        self.evidence["samples"].update(sql_success_ratio=2_000_000_024, sql_p99_ms=2_000_000_024)
+        with self.assertRaisesRegex(ValueError, "threshold failed for sql_success_ratio"):
+            self.evaluate()
+
+    def test_relative_limit_equality_is_accepted_and_output_is_json(self):
+        self.policy["metrics"].update(sql_p99_ms_max=1.1, sql_p99_regression_ratio_max=.1,
+                                      observer_cpu_overhead_ratio_max=.8)
+        self.evidence["measurement_pairs"][0]["treatment"]["sql_p99_ms"] = 1.1
+        self.evidence["metrics"].update(sql_p99_ms=1.1, sql_p99_regression_ratio=.1)
+        report = self.evaluate()
+        self.assertEqual(report["metrics"]["sql_p99_regression_ratio"]["measured"], .1)
+        self.assertEqual(json.loads(json.dumps(report, allow_nan=False)), report)
+        self.assertEqual(slo.slo_measurements.summarize(self.policy, self.evidence), report["measurements"])
+
+    def test_report_rounding_cannot_hide_observer_cpu_violation(self):
+        self.policy["metrics"]["observer_cpu_overhead_ratio_max"] = .8
+        self.evidence["measurement_pairs"][0]["baseline"]["sql_cpu_micros"] = 1_440_000.0001
+        with self.assertRaisesRegex(ValueError, "threshold failed for observer_cpu_overhead_ratio"):
+            self.evaluate()
+
+    def test_subnormal_cpu_cannot_zero_the_comparison_denominator(self):
+        self.evidence["measurement_pairs"][0]["observer_off"]["sql_cpu_micros"] = 5e-324
+        with self.assertRaises(ValueError):
+            self.evaluate()
+
+    def test_report_does_not_replace_accepted_raw_measurement(self):
+        self.evidence["metrics"]["sql_p99_ms"] = .7999999999
+        report = self.evaluate()
+        self.assertEqual(report["metrics"]["sql_p99_ms"]["measured"], .8)
+
+    def test_regression_alone_cannot_pass_on_the_rounded_summary(self):
+        self.policy["metrics"].update(sql_p99_ms_max=2, sql_p99_regression_ratio_max=.1)
+        self.evidence["measurement_pairs"][0]["treatment"]["sql_p99_ms"] = 1.1000000001
+        self.evidence["metrics"].update(sql_p99_ms=1.1000000001, sql_p99_regression_ratio=.1)
+        with self.assertRaisesRegex(ValueError, "threshold failed for sql_p99_regression_ratio"):
+            self.evaluate()
+
+    def test_input_files_cannot_round_over_the_policy_boundary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest = root / "distribution.json"
+            manifest.write_text(json.dumps({"version": VERSION}))
+            self.evidence["distribution_manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            self.policy["metrics"]["sql_p99_ms_max"] = .8
+            policy, evidence = root / "policy.json", root / "evidence.json"
+            valid_policy = json.dumps(self.policy)
+            valid_evidence = json.dumps(self.evidence)
+            policy.write_text(valid_policy)
+            evidence.write_text(valid_evidence)
+            self.assertTrue(slo.verify(policy, evidence, manifest)["slo_passed"])
+            # Put the longer decimal in an actual treatment window, not in the reported summary.
+            pairs = self.evidence["measurement_pairs"]
+            pairs[0]["treatment"]["sql_p99_ms"] = "boundary"
+            evidence.write_text(json.dumps(self.evidence).replace('"boundary"', '0.80000000000000001'))
+            with self.assertRaisesRegex(ValueError, "precision"):
+                slo.verify(policy, evidence, manifest)
+            evidence.write_text(valid_evidence)
+            policy.write_text(valid_policy.replace('"sql_p99_ms_max": 0.8', '"sql_p99_ms_max": 0.79999999999999999'))
+            with self.assertRaisesRegex(ValueError, "precision"):
+                slo.verify(policy, evidence, manifest)
+
+    def test_decimal_round_trip_and_range(self):
+        self.assertEqual(slo._json(b'{"x": 8.00e-1}', measurement=True), {"x": .8})
+        for value in (b"1e-500", b"1e500", b"9007199254740991.9"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                slo._json(value, measurement=True)
+
+    def _place_other_boot(self, index, offset_us):
+        pairs = self.evidence["measurement_pairs"]
+        instance = pairs[0]["baseline"]["instance"]
+        for lane in ("observer_off", "baseline", "treatment"):
+            window = pairs[index][lane]
+            window["instance"].update(vm_uid=instance["vm_uid"], compute_instance_id=instance["compute_instance_id"])
+            window["started_at_unix_micros"] += offset_us
+            window["finished_at_unix_micros"] += offset_us
+
+    def test_boot_label_change_cannot_duplicate_sql_windows(self):
+        original = copy.deepcopy(self.evidence)
+        # Same major and cross-major reuse, including one microsecond of overlap.
+        for index in (1, 2):
+            for offset in (0, 179_999_999):
+                with self.subTest(index=index, offset=offset):
+                    self.evidence = copy.deepcopy(original)
+                    self._place_other_boot(index, offset)
+                    with self.assertRaisesRegex(ValueError, "boot spans overlap"):
+                        self.evaluate()
+
+    def test_another_boot_cannot_fit_between_windows(self):
+        # All six windows are disjoint, but boot A cannot resume after boot B.
+        self._place_other_boot(1, 60_000_000)
+        first = self.evidence["measurement_pairs"][0]
+        for lane in ("baseline", "treatment"):
+            first[lane]["started_at_unix_micros"] += 180_000_000
+            first[lane]["finished_at_unix_micros"] += 180_000_000
+        with self.assertRaisesRegex(ValueError, "boot spans overlap"):
+            self.evaluate()
+
+    def test_adjacent_boot_spans_allow_unordered_inputs(self):
+        self._place_other_boot(1, 180_000_000)
+        self.evidence["measurement_pairs"].reverse()
+        report = self.evaluate()
+        self.assertEqual(report["measurements"]["independent_boots"], {"17": 2, "18": 2})
+        self.assertEqual(report["metrics"]["sql_success_ratio"]["samples"], 32)

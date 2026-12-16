@@ -2,6 +2,7 @@
 
 import math
 import re
+from fractions import Fraction
 
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
@@ -28,7 +29,7 @@ def _identity(value):
     if (not isinstance(value, dict) or value.keys() != keys or
             any(not isinstance(v, str) or not _ID.fullmatch(v) for v in value.values())):
         raise ValueError("SLO measurement lacks exact VM/Compute/PG boot identity")
-    return tuple(value[k] for k in sorted(keys))
+    return value["vm_uid"], value["compute_instance_id"], value["pg_boot_id"]
 
 
 def _window(value, minimum_seconds, minimum_sql, observer, resize):
@@ -62,10 +63,15 @@ def _window(value, minimum_seconds, minimum_sql, observer, resize):
         actions[kind] = [_number(sample, kind + " duration") for sample in samples]
     return {"identity": identity, "start": start, "end": end, "conditions": conditions,
             "attempts": attempts, "successes": successes, "p99": p99,
-            "cpu_per_success": cpu / successes, "actions": actions}
+            "cpu_per_success": Fraction(str(cpu)) / successes, "actions": actions}
 
 
 def summarize(policy, evidence):
+    summary, _ = recompute(policy, evidence)
+    return summary
+
+
+def recompute(policy, evidence):
     """只核测量结构和确定摘要；真实采集可信度仍由最终验收链承担。"""
     if any(type(document.get("measurement_schema_version")) is not int or
            document["measurement_schema_version"] != 2 for document in (policy, evidence)):
@@ -86,6 +92,8 @@ def summarize(policy, evidence):
         raise ValueError("Missing or oversized SLO measurement pairs")
     coverage = {major: set() for major in majors}
     seen_ids = set()
+    seen_boots = set()
+    boot_spans = {}
     calculated = []
     for pair in pairs:
         if not isinstance(pair, dict):
@@ -107,14 +115,19 @@ def summarize(policy, evidence):
         windows = sorted((window["start"], window["end"]) for window in (baseline, treatment, observer_off))
         if any(left[1] > right[0] for left, right in zip(windows, windows[1:])):
             raise ValueError("SLO independent comparison windows overlap")
-        if treatment["identity"] in coverage[major]:
+        if treatment["identity"] in seen_boots:
             raise ValueError("Reused SLO PG boot cannot count as an independent run")
+        seen_boots.add(treatment["identity"])
+        # A single postmaster must cover all three windows, including any gaps.
+        # Another boot on this VM/Compute cannot run in a gap or share its samples.
+        vm_uid, compute_id, _ = treatment["identity"]
+        boot_spans.setdefault((vm_uid, compute_id), []).append((windows[0][0], windows[-1][1]))
         coverage[major].add(treatment["identity"])
         calculated.append({
-            "sql_success_ratio": treatment["successes"] / treatment["attempts"],
+            "sql_success_ratio": Fraction(treatment["successes"], treatment["attempts"]),
             "sql_p99_ms": treatment["p99"],
             # 两个 ratio 均为相对增量，可为负；-1 表示极限下降 100%。
-            "sql_p99_regression_ratio": treatment["p99"] / baseline["p99"] - 1,
+            "sql_p99_regression_ratio": Fraction(str(treatment["p99"])) / Fraction(str(baseline["p99"])) - 1,
             "grow_duration_ms": max(treatment["actions"]["grow"]),
             "shrink_duration_ms": max(treatment["actions"]["shrink"]),
             "observer_cpu_overhead_ratio": baseline["cpu_per_success"] / observer_off["cpu_per_success"] - 1,
@@ -122,6 +135,10 @@ def summarize(policy, evidence):
             "grow_samples": len(treatment["actions"]["grow"]),
             "shrink_samples": len(treatment["actions"]["shrink"]),
         })
+    for spans in boot_spans.values():
+        spans.sort()
+        if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+            raise ValueError("SLO PG boot spans overlap on the same VM and Compute")
     if any(len(boots) < minimum_boots for boots in coverage.values()):
         raise ValueError("SLO evidence does not cover enough independent boots for every PG major")
     metrics = {name: (min if name == "sql_success_ratio" else max)(run[name] for run in calculated)
@@ -135,12 +152,17 @@ def summarize(policy, evidence):
     reported_metrics, reported_samples = evidence.get("metrics"), evidence.get("samples")
     if not isinstance(reported_metrics, dict) or not isinstance(reported_samples, dict):
         raise ValueError("Missing SLO reported metric summary")
+    # The same numbers are used both for report consistency and the second policy check.
+    metrics = {k: (v if isinstance(v, Fraction) else Fraction(str(v))) for k, v in metrics.items()}
     for name, expected in metrics.items():
+        if not -1 <= expected <= MAX_EXACT_INTEGER:
+            raise ValueError(f"SLO computed metric outside supported range: {name}")
         actual = reported_metrics.get(name)
-        if type(actual) not in (int, float) or not math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-9):
+        if (type(actual) not in (int, float) or not -1 <= actual <= MAX_EXACT_INTEGER or
+                not math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-9)):
             raise ValueError(f"SLO summary differs from per-boot measurements: {name}")
         if type(reported_samples.get(name)) is not int or reported_samples[name] != samples[name]:
             raise ValueError(f"SLO sample summary differs from measured windows: {name}")
     return {"measurement_schema_version": 2,
             "independent_boots": {str(major): len(boots) for major, boots in coverage.items()},
-            "minimum_window_seconds": minimum_seconds, "measurement_pairs": len(calculated)}
+            "minimum_window_seconds": minimum_seconds, "measurement_pairs": len(calculated)}, metrics

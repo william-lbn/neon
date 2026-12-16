@@ -270,19 +270,13 @@ class ReleaseContractTests(unittest.TestCase):
         self.assertIn("python3 ci/run-release-contracts.py", branch_pr)
         self.assertNotIn("python3 -m unittest discover -s ci -p 'test_*.py' -v", branch_pr)
         self.assertIn("  dsga-unified-release:\n    needs: contracts", branch_pr)
-        self.assertIn(
-            "uses: william-lbn/neon/.github/workflows/dsga-release.yml@338374c3e7be81ef66124533b6992d00dfaddaaa",
-            branch_pr,
-        )
+        self.assertIn("    uses: ./.github/workflows/dsga-release.yml\n", branch_pr)
         self.assertIn(
             "if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') "
             "&& github.ref == 'refs/heads/codex/dsga-neon-v3-20261019'",
             branch_pr,
         )
-        self.assertRegex(
-            branch_pr,
-            r"uses: william-lbn/neon/\.github/workflows/dsga-release\.yml@[a-f0-9]{40}",
-        )
+        self.assertNotRegex(branch_pr, r"uses: [^\n]*/dsga-release\.yml@")
         self.assertIn("      normal_guest: false", branch_pr)
         self.assertNotIn("secrets: inherit", branch_pr)
         self.assertIn(

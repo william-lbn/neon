@@ -19,7 +19,7 @@ use indexmap::IndexMap;
 use ini::Ini;
 use notify::{RecursiveMode, Watcher};
 use postgres::config::Config;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncReadExt;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_postgres;
@@ -329,6 +329,14 @@ pub async fn get_existing_dbs_async(
 /// 'ready'.
 #[instrument(skip_all, fields(pgdata = %pgdata.display()))]
 pub fn wait_for_postgres(pg: &mut Child, pgdata: &Path) -> Result<()> {
+    wait_for_postgres_by(pgdata, pg.id(), || pg.try_wait())
+}
+
+pub(crate) fn wait_for_postgres_by(
+    pgdata: &Path,
+    pid: u32,
+    mut poll_exit: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<()> {
     let pid_path = pgdata.join("postmaster.pid");
 
     // PostgreSQL writes line "ready" to the postmaster.pid file, when it has
@@ -380,7 +388,7 @@ pub fn wait_for_postgres(pg: &mut Child, pgdata: &Path) -> Result<()> {
     let started_at = Instant::now();
     let mut postmaster_pid_seen = false;
     loop {
-        if let Ok(Some(status)) = pg.try_wait() {
+        if let Some(status) = poll_exit()? {
             // Postgres exited, that is not what we expected, bail out earlier.
             // Keep both normal exits and the Unix signal in configure diagnostics.
             bail!("Postgres exited unexpectedly ({status})");
@@ -399,17 +407,14 @@ pub fn wait_for_postgres(pg: &mut Child, pgdata: &Path) -> Result<()> {
         if let Ok(file) = File::open(&pid_path) {
             if !postmaster_pid_seen {
                 debug!("postmaster.pid appeared");
-                watcher
-                    .unwatch(pgdata)
-                    .expect("Failed to remove pgdata dir watch");
-                watcher
-                    .watch(&pid_path, RecursiveMode::NonRecursive)
-                    .expect("Failed to add postmaster.pid file watch");
+                watcher.unwatch(pgdata)?;
+                watcher.watch(&pid_path, RecursiveMode::NonRecursive)?;
                 postmaster_pid_seen = true;
             }
 
-            let file = BufReader::new(file);
-            let last_line = file.lines().last();
+            let mut lines = BufReader::new(file).lines();
+            let owner = lines.next().transpose()?;
+            let last_line = lines.last();
 
             // Pid file could be there and we could read it, but it could be empty, for example.
             if let Some(Ok(line)) = last_line {
@@ -418,6 +423,14 @@ pub fn wait_for_postgres(pg: &mut Child, pgdata: &Path) -> Result<()> {
 
                 // Now Postgres is ready to accept connections
                 if status == "ready" {
+                    // 旧目录内的 ready 不代表这次启动成功。再次检查退出与通知的竞态。
+                    anyhow::ensure!(
+                        owner.as_deref().and_then(|line| line.trim().parse::<u32>().ok()) == Some(pid),
+                        "postmaster.pid does not belong to the starting process"
+                    );
+                    if let Some(status) = poll_exit()? {
+                        bail!("Postgres exited unexpectedly ({status})");
+                    }
                     break;
                 }
             }
@@ -562,68 +575,82 @@ pub async fn tune_pgbouncer(
 /// and send them to the logger. In the future we may also want to add context to
 /// these logs.
 pub fn handle_postgres_logs(stderr: std::process::ChildStderr) -> JoinHandle<Result<()>> {
-    tokio::spawn(async move {
-        let stderr = tokio::process::ChildStderr::from_std(stderr)?;
-        handle_postgres_logs_async(stderr).await
+    handle_postgres_logs_until(stderr, tokio_util::sync::CancellationToken::new())
+}
+
+/// 将同步输出移出 Tokio 工作线程。取消只唤醒等待管道的任务，不能把取消当成 EOF。
+pub(crate) fn handle_postgres_logs_until(
+    stderr: std::process::ChildStderr,
+    stop: tokio_util::sync::CancellationToken,
+) -> JoinHandle<Result<()>> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        runtime.block_on(async move {
+            let pipe = tokio::process::ChildStderr::from_std(stderr)?;
+            let collect = handle_postgres_logs_async(pipe, |bytes| std::io::stderr().write_all(bytes));
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => anyhow::bail!("PG stderr collection cancelled"),
+                status = collect => status,
+            }
+        })
     })
 }
 
 /// 新ABI只接受原Rust pipe读端。read0前不返回成功，不把PM Wait当EOF。
-pub(crate) fn handle_original_postgres_logs(stderr: std::fs::File) -> JoinHandle<Result<()>> {
-    tokio::spawn(async move {
-        let receipt=crate::dsg_pg_stderr::drain_original_pg_stderr(stderr).await?;
-        anyhow::ensure!(receipt.eof_observed,"original PG stderr EOF absent");
+pub(crate) fn handle_original_postgres_logs_until(
+    stderr: std::fs::File,
+    stop: tokio_util::sync::CancellationToken,
+) -> JoinHandle<Result<()>> {
+    tokio::task::spawn_blocking(move || {
+        let receipt = crate::dsg_pg_stderr::drain_original_pg_stderr(stderr, stop)?;
+        anyhow::ensure!(receipt.eof_observed, "original PG stderr EOF absent");
         Ok(())
     })
 }
 
-/// Read Postgres logs from `stderr` until EOF. Buffer is flushed on one of the following conditions:
-/// - next line starts with timestamp
-/// - EOF
-/// - no new lines were written for the last 100 milliseconds
-async fn handle_postgres_logs_async(stderr: tokio::process::ChildStderr) -> Result<()> {
-    let mut lines = tokio::io::BufReader::new(stderr).lines();
-    let timeout_duration = Duration::from_millis(100);
-    let ts_regex =
-        regex::Regex::new(r"^\d+-\d{2}-\d{2} \d{2}:\d{2}:\d{2}").expect("regex is valid");
+// 与原管道共用有界分组。普通 stderr 仍严格检查 UTF-8，并在写错后排空读端。
+struct Emit<F>(F);
 
-    let mut buf = vec![];
-    loop {
-        let next_line = timeout(timeout_duration, lines.next_line()).await;
-
-        // we should flush lines from the buffer if we cannot continue reading multiline message
-        let should_flush_buf = match next_line {
-            // Flushing if new line starts with timestamp
-            Ok(Ok(Some(ref line))) => ts_regex.is_match(line),
-            // Flushing on EOF, timeout or error
-            _ => true,
-        };
-
-        if !buf.is_empty() && should_flush_buf {
-            // join multiline message into a single line, separated by unicode Zero Width Space.
-            // "PG:" suffix is used to distinguish postgres logs from other logs.
-            let combined = format!("PG:{}\n", buf.join("\u{200B}"));
-            buf.clear();
-
-            // sync write to stderr to avoid interleaving with other logs
-            use std::io::Write;
-            let res = std::io::stderr().lock().write_all(combined.as_bytes());
-            if let Err(e) = res {
-                tracing::error!("error while writing to stderr: {}", e);
-            }
-        }
-
-        // if not timeout, append line to the buffer
-        if next_line.is_ok() {
-            match next_line?? {
-                Some(line) => buf.push(line),
-                // EOF
-                None => break,
-            };
-        }
+impl<F: FnMut(&[u8]) -> std::io::Result<()>> std::io::Write for Emit<F> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        (self.0)(bytes)?;
+        Ok(bytes.len())
     }
 
-    Ok(())
+    // emit 已处理整组。首错由 BoundedLogs 记录，避免 write_all 自动重试 Interrupted。
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        (self.0)(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) async fn handle_postgres_logs_async(
+    mut stderr: impl tokio::io::AsyncRead + Unpin,
+    emit: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<()> {
+    let mut logs = crate::dsg_pg_stderr::BoundedLogs::strict_utf8();
+    let mut sink = Emit(emit);
+    let mut buffer = [0; 8192];
+    loop {
+        match timeout(Duration::from_millis(100), stderr.read(&mut buffer)).await {
+            Ok(Ok(0)) => {
+                let receipt = logs.finish(&mut sink)?;
+                anyhow::ensure!(receipt.eof_observed, "PG stderr EOF absent");
+                return Ok(());
+            }
+            Ok(Ok(n)) => logs.feed(&buffer[..n], &mut sink)?,
+            Ok(Err(error)) => {
+                logs.flush(&mut sink)?;
+                return Err(error.into());
+            }
+            Err(_) => logs.flush(&mut sink)?,
+        }
+    }
 }
 
 /// `Postgres::config::Config` handles database names with whitespaces
@@ -639,6 +666,60 @@ pub fn postgres_conf_for_db(connstr: &url::Url, dbname: &str) -> Result<Config> 
 mod tests {
     use super::wait_for_postgres;
     use std::process::Command;
+
+    fn groups(bytes: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut output = Vec::new();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        rt.block_on(super::handle_postgres_logs_async(bytes, |row| {
+            output.push(row.to_vec());
+            Ok(())
+        }))?;
+        Ok(output)
+    }
+
+    #[test]
+    fn postgres_groups_preserve_boundaries() -> anyhow::Result<()> {
+        let two = groups(b"a\r\nb\n2026-12-16 00:00:00 c")?;
+        assert_eq!(two[0], "PG:a\u{200b}b\n".as_bytes());
+        assert_eq!(two[1], b"PG:2026-12-16 00:00:00 c\n");
+        let line = "x".repeat(16 * 1024 - 1);
+        let crlf = groups(format!("{line}\r\n").as_bytes())?;
+        assert_eq!(crlf, vec![format!("PG:{line}\n").into_bytes()]);
+        let unicode = groups(format!("{line}🌏\n").as_bytes())?;
+        assert_eq!(unicode, vec![format!("PG:{line}\n").into_bytes(), "PG:🌏\n".as_bytes().to_vec()]);
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_groups_reject_broken_utf8_and_preserve_first_error() -> anyhow::Result<()> {
+        let err = groups(b"a\n\xF0\x9F").unwrap_err();
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::InvalidData);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let mut calls = 0;
+        let input = &b"a\n2026-12-16 00:00:01 b\n\xFF\n2026-12-16 00:00:02 c\n"[..];
+        let failure = rt.block_on(super::handle_postgres_logs_async(input, |_| {
+            calls += 1;
+            if calls == 1 {
+                return Err(std::io::Error::other("first group failed"));
+            }
+            Ok(())
+        })).unwrap_err();
+        assert_eq!(failure.to_string(), "first group failed");
+        assert!(calls >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_groups_bound_each_emission() -> anyhow::Result<()> {
+        let input = "x".repeat(1024 * 1024);
+        let rows = groups(input.as_bytes())?;
+        assert_eq!(rows.len(), 64);
+        for row in rows {
+            assert_eq!(row.len(), 16 * 1024 + 4);
+            assert!(row.starts_with(b"PG:") && row.ends_with(b"\n"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn postmaster_startup_preserves_exit_and_signal() -> anyhow::Result<()> {

@@ -68,9 +68,9 @@ RUN --network=none --mount=type=bind,source=.,target=/guest-build-input,readonly
         --normal-base-image-sha="${GUEST_BASE_IMAGE##*@sha256:}"; \
     if [ -n "$ORDINARY_GUARD_SHA256" ]; then \
         printf '%s  %s\n' "$LFC_SHA256" "$lfc" "$ORDINARY_GUARD_SHA256" "$dst" | sha256sum -c -; \
-        cp -- /rootdisk/usr/share/neon-dsga/native-build.json /out/native-build.json; \
-        cp -- /rootdisk/neonvm/config/dsga-normal-system-source.json /out/dsga-normal-system-source.json; \
     fi; \
+    cp -- /rootdisk/usr/share/neon-dsga/native-build.json /out/native-build.json; \
+    cp -- /rootdisk/neonvm/config/dsga-normal-system-source.json /out/dsga-normal-system-source.json; \
     truncate -s 4G /disk.raw; \
     mkfs.ext4 -q -F -L vmroot -d /rootdisk /disk.raw; \
     qemu-img convert -f raw -O qcow2 -o cluster_size=2M,lazy_refcounts=on /disk.raw /out/disk.qcow2; \

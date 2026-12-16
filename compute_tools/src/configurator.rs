@@ -32,7 +32,7 @@ fn configurator_main_loop(compute: &Arc<ComputeNode>) {
             // the status has changed while we were waiting for the lock, and we might not need to
             // wait on the condition variable. Otherwise, we might end up in some soft-/deadlock, i.e.
             // we are waiting for a condition variable that will never be signaled.
-            if state.status != ComputeStatus::ConfigurationPending {
+            if !matches!(state.status, ComputeStatus::ConfigurationPending | ComputeStatus::Failed) {
                 state = compute.state_changed.wait(state).unwrap();
             }
         }
@@ -117,9 +117,10 @@ fn configurator_main_loop(compute: &Arc<ComputeNode>) {
                 Ok(Some(pspec)) => {
                     {
                         let mut state = compute.state.lock().unwrap();
-                        // Defensive programming to make sure this thread is indeed the only one that can move the compute
-                        // node out of the `RefreshConfiguration` state. Would be nice if we can encode this invariant
-                        // into the type system.
+                        // 取配置期间如果收尾已经失败，不得恢复 Running 或替换 spec。
+                        if state.status == ComputeStatus::Failed {
+                            return;
+                        }
                         assert_eq!(state.status, ComputeStatus::RefreshConfiguration);
 
                         // HCC刷新也必须遵守同一启动契约，不能绕过HTTP重配的检查。
@@ -180,6 +181,9 @@ fn configurator_main_loop(compute: &Arc<ComputeNode>) {
                 }
                 // Control plane (HCM)'s response does not contain a spec. This is the "Empty" attachment case.
                 Ok(None) => {
+                    if compute.get_status() == ComputeStatus::Failed {
+                        return;
+                    }
                     info!(
                         "Compute Manager signaled that this compute is no longer attached to any storage. Exiting."
                     );

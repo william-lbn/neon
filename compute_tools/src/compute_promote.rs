@@ -18,6 +18,27 @@ pub(crate) struct PromotionTask {
 }
 
 impl ComputeState {
+    // pg_promote 可先于 SHOW 和 replace_spec 成功。任务失败、尚未终结或
+    // 发布者消失时，旧 Replica 配置无法证明原 PG 仍是只读库。
+    pub(crate) fn verify_shutdown_role(
+        &self,
+        launched: ComputeMode,
+        configured: ComputeMode,
+    ) -> anyhow::Result<()> {
+        let expected = match &self.promote_state {
+            None => launched,
+            Some(task)
+                if launched == ComputeMode::Replica
+                    && matches!(&*task.outcome.borrow(), PromoteState::Completed { .. }) =>
+            {
+                ComputeMode::Primary
+            }
+            Some(_) => bail!("shutdown promotion unconfirmed"),
+        };
+        anyhow::ensure!(configured == expected, "shutdown role unconfirmed");
+        Ok(())
+    }
+
     pub(crate) fn promotion_blocks_cache_tasks(&self) -> bool {
         self.promote_state.as_ref().is_some_and(|task| {
             matches!(
@@ -321,5 +342,68 @@ mod tests {
             reconfigure_time_ms: 1,
         });
         assert!(!state.promotion_blocks_cache_tasks());
+    }
+
+    #[test]
+    fn shutdown_requires_the_original_role_or_confirmed_promotion() {
+        use ComputeMode::{Primary, Replica, Static};
+
+        let (mut state, spec) = replica();
+        let modes = [Primary, Replica, Static(Lsn(8)), Static(Lsn(16))];
+        for launched in modes {
+            for configured in modes {
+                assert_eq!(
+                    state.verify_shutdown_role(launched, configured).is_ok(),
+                    launched == configured
+                );
+            }
+        }
+        let (tx, outcome) = watch::channel(PromoteState::Completed {
+            lsn_wait_time_ms: 1,
+            pg_promote_time_ms: 1,
+            reconfigure_time_ms: 1,
+        });
+        state.promote_state = Some(PromotionTask {
+            request: promotion_request(&spec, Lsn(8)).unwrap(),
+            outcome,
+        });
+        drop(tx); // 已发布的成功结果在原任务退出后仍然有效。
+        for launched in modes {
+            for configured in modes {
+                assert_eq!(
+                    state.verify_shutdown_role(launched, configured).is_ok(),
+                    launched == Replica && configured == Primary
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_cannot_infer_a_role_from_an_unconfirmed_promotion() {
+        let (mut state, spec) = replica();
+        for failed in [false, true] {
+            let (tx, outcome) = watch::channel(PromoteState::NotPromoted);
+            state.promote_state = Some(PromotionTask {
+                request: promotion_request(&spec, Lsn(8)).unwrap(),
+                outcome,
+            });
+            if failed {
+                tx.send_replace(PromoteState::Failed {
+                    error: "lost response after promotion".into(),
+                });
+            }
+            let check = || {
+                for configured in [ComputeMode::Replica, ComputeMode::Primary] {
+                    assert!(
+                        state
+                            .verify_shutdown_role(ComputeMode::Replica, configured)
+                            .is_err()
+                    );
+                }
+            };
+            check();
+            drop(tx);
+            check();
+        }
     }
 }

@@ -1663,6 +1663,15 @@ COPY . .
 RUN make -j $(getconf _NPROCESSORS_ONLN) -C pgxn -s install-compute \
       BUILD_TYPE=release CARGO_BUILD_FLAGS="--locked --release" NEON_CARGO_ARTIFACT_TARGET_DIR="$(pwd)/target/release"
 
+# Reuse the installed ABI and the objects that feed this exact compute image.
+# Scope validation to the current candidate without invalidating the build layer.
+ARG BUILD_TAG
+RUN case "$PG_VERSION" in \
+      v17|v18) echo "Checking Neon PGXS for $PG_VERSION ($BUILD_TAG)" && \
+        bash ci/test-dsg-wal-pgxs.sh "$PG_VERSION" /usr/local/pgsql pgxn/neon wal-pgxs && \
+        jq -e '.installedVerified == true' wal-pgxs/result.json ;; \
+    esac
+
 #########################################################################################
 #
 # Layer "extensions-none"

@@ -3,6 +3,8 @@
 import hashlib
 import json
 import math
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 
 import slo_measurements
@@ -32,12 +34,25 @@ def _object(pairs):
     return obj
 
 
-def _json(raw):
+def _measurement_float(token):
+    # Preserve the interpreted decimal when passing through the existing float API.
+    # Reject silent precision loss before comparing a policy or a measurement.
+    try:
+        value = float(token)
+        if math.isfinite(value) and Decimal(token) == Decimal(str(value)):
+            return value
+    except (InvalidOperation, OverflowError, ValueError):
+        pass
+    raise ValueError("SLO measurement precision or range loss")
+
+
+def _json(raw, *, measurement=False):
     if len(raw) > MAX_DOCUMENT_BYTES:
         raise ValueError("SLO JSON document exceeds the bounded input size")
     def nonfinite(value):
         raise ValueError(f"Non-finite JSON value {value}")
-    return json.loads(raw, object_pairs_hook=_object, parse_constant=nonfinite)
+    return json.loads(raw, object_pairs_hook=_object, parse_constant=nonfinite,
+                      parse_float=_measurement_float if measurement else float)
 
 
 def _metric(value, metric):
@@ -92,7 +107,14 @@ def evaluate(policy, evidence, version, distribution_sha256):
             raise ValueError(f"SLO threshold failed for {name}")
         summary[name] = {"measured": observation, "threshold": limit, "samples": count}
 
-    measurements = slo_measurements.summarize(policy, evidence)
+    measurements, observed = slo_measurements.recompute(policy, evidence)
+    # Rounding is allowed when comparing the report, never when deciding a policy limit.
+    for threshold, name in LIMITS.items():
+        actual = observed[name]
+        limit = Fraction(str(summary[name]["threshold"]))
+        if (threshold.endswith("_min") and actual < limit) or (threshold.endswith("_max") and actual > limit):
+            raise ValueError(f"SLO threshold failed for {name}")
+        summary[name]["measured"] = float(actual)
     return {"scope": scope, "distribution_manifest_sha256": distribution_sha256,
             "measurements": measurements,
             "slo_passed": True, "hard_assertions": assertions, "metrics": summary}
@@ -100,5 +122,6 @@ def evaluate(policy, evidence, version, distribution_sha256):
 
 def verify(policy_path, evidence_path, distribution_path):
     manifest = Path(distribution_path).read_bytes()
-    return evaluate(_json(Path(policy_path).read_bytes()), _json(Path(evidence_path).read_bytes()),
+    return evaluate(_json(Path(policy_path).read_bytes(), measurement=True),
+                    _json(Path(evidence_path).read_bytes(), measurement=True),
                     _json(manifest)["version"], hashlib.sha256(manifest).hexdigest())

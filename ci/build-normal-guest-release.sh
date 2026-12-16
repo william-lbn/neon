@@ -13,27 +13,31 @@ carrier=$8
 case "$major" in 17|18) ;; *) exit 2 ;; esac
 [[ "$carrier" =~ ^docker\.io/williamluckyli/[a-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]
 python3 ci/dsga_release.py verify-attempt --tag "$tag" --arch amd64
-[[ ! -e "$output" ]]
+# 旧目录和悬空链接也算已有尝试，不能自动重开。
+[[ ! -e "$output" && ! -L "$output" && ! -e "$output.pending" && ! -L "$output.pending" ]]
 artifacts=$(realpath "$artifacts")
 autoscaling=$(realpath "$autoscaling")
 ordinary=$(realpath "$ordinary")
 mkdir -p "$(dirname "$output")"
-stage="$output.pending"
+# 与正式目录同盘，避开 output/normal-*/*.json。mkdir 独占本次尝试。
+stage="$(dirname -- "$output")/.$(basename -- "$output").pending"
 mkdir -m 0700 -- "$stage"
 container=
+published=0
 cleanup() {
   status=$?
   if [[ -n "$container" ]]; then docker rm "$container" >&2 || true; fi
-  if [[ "$status" = 0 ]]; then
+  if [[ "$status" = 0 && "$published" = 1 ]]; then
     rm -rf -- "$stage"
   else
+    if [[ "$status" = 0 ]]; then status=1; fi
     printf 'Normal Guest attempt evidence preserved at %s\n' "$stage" >&2
   fi
   exit "$status"
 }
 trap cleanup EXIT
 
-python3 - "$artifacts" "$major" "$tag" "$stage" <<'PY'
+python3 - "$artifacts" "$major" "$tag" "$stage" "$carrier" <<'PY'
 import json
 import pathlib
 import subprocess
@@ -43,7 +47,7 @@ sys.path.insert(0, "ci")
 import normal_release
 import release
 
-records, major, tag, stage = sys.argv[1:]
+records, major, tag, stage, carrier = sys.argv[1:]
 version = "v" + major
 images = release.load_images(records)
 execution = release.validate_current_execution(tag)
@@ -70,7 +74,14 @@ normal_release.require(compute.get("postgres_source") == release.LOCK["postgres"
 daemon = images["neonvm-daemon"]
 kernel = images["vm-kernel-normal"]
 builder = images["vm-builder"]
+# 基底必须记录实际选择的载体、计算和守护镜像。标签由独立的打包读回再核对。
+sources = normal_release.base_sources({
+    "carrier": carrier,
+    "compute": normal_release.immutable_reference(compute),
+    "daemon": normal_release.immutable_reference(daemon),
+}, version, release.LOCK["registry"])
 inputs = {
+    "base_sources": sources,
     "postgres_major": int(major),
     "disk_tools_image": normal_release.immutable_reference(images["neonvm-runner"]),
     "kernel_image": normal_release.immutable_reference(kernel),
@@ -84,6 +95,7 @@ inputs = {
                            "dsga_resource_guard": daemon["runtime_elf_sha256"]["dsga_resource_guard"]},
 }
 path = pathlib.Path(stage)
+(path / "base-sources.json").write_text(json.dumps(sources, sort_keys=True) + "\n")
 (path / "inputs.json").write_text(json.dumps(inputs, sort_keys=True) + "\n")
 (path / "postgres.commit").write_text(compute["postgres_source"] + "\n")
 (path / "source-images.json").write_text(json.dumps({name: normal_release.immutable_reference(images[name])
@@ -114,11 +126,12 @@ registry=$(jq -er .registry ci/distribution.json)
 name="vm-compute-node-v$major"
 base_name="normal-guest-base-v$major"
 base_destination="$registry/$base_name:$tag"
-mkdir "$stage/base-context" "$stage/publish" "$stage/images"
+mkdir "$stage/base-context" "$stage/images"
+mkdir -m 0700 -- "$stage/publish"
 docker buildx build --builder "$buildx" --platform linux/amd64 --network=none --provenance=false \
-  --build-arg "CARRIER_IMAGE=$carrier" \
-  --build-arg "COMPUTE_IMAGE=$(jq -er --arg name "compute-node-v$major" '.[$name]' "$stage/source-images.json")" \
-  --build-arg "DAEMON_IMAGE=$(jq -er '.["neonvm-daemon"]' "$stage/source-images.json")" \
+  --build-arg "CARRIER_IMAGE=$(jq -er .carrier "$stage/base-sources.json")" \
+  --build-arg "COMPUTE_IMAGE=$(jq -er .compute "$stage/base-sources.json")" \
+  --build-arg "DAEMON_IMAGE=$(jq -er .daemon "$stage/base-sources.json")" \
   --build-arg "NEON_SOURCE=$(jq -er .neon_source "$stage/inputs.json")" \
   --build-arg "AUTOSCALING_SOURCE=$(jq -er .guest_autoscaling_source "$stage/inputs.json")" \
   --build-arg "POSTGRES_SOURCE=$(cat "$stage/postgres.commit")" --build-arg "POSTGRES_MAJOR=$major" \
@@ -128,6 +141,7 @@ docker buildx build --builder "$buildx" --platform linux/amd64 --network=none --
 base_digest=$(jq -er '."containerimage.digest"' "$stage/base-metadata.json")
 publish_archive base "$stage/base.oci.tar" "$base_destination" "$base_digest"
 python3 ci/release.py record --name "$base_name" --image "$base_destination" --digest "$base_digest" \
+  --normal-base-sources "$stage/base-sources.json" \
   --output "$stage/publish/$base_name.json"
 jq --arg base "$registry/$base_name@$base_digest" '.base_image=$base' "$stage/inputs.json" > "$stage/assembly-inputs.json"
 cp -a "$artifacts/." "$stage/images/"
@@ -159,4 +173,21 @@ container=
 python3 ci/release.py record --name "$name" --image "$destination" --digest "$digest" \
   --vm-disk "$stage/disk.qcow2" --vm-input-images "$stage/images" \
   --normal-guest "$stage/assembly" --output "$stage/publish/$name.json"
+# 只留本次验证需要的原件。与两份运行记录一起移交，独立于 CI 的 JSON 通配路径。
+# 同一暂存目录使用硬链接，保留大文件但不复制第二份。任意失败保留整个原尝试。
+evidence="$stage/publish/evidence"
+mkdir -m 0700 -- "$evidence"
+for file in base.oci.tar base-sources.json base-metadata.json base-registry-after.json guest-registry-after.json \
+    assembly/assembly-inputs.json assembly/base-provenance.json assembly/assembly-receipt.json \
+    assembly/ordinary-input-readback.json assembly/normal-readback.json assembly/oci-metadata.json \
+    assembly/native-build.json assembly/dsga-normal-system-source.json assembly/guest.oci.tar; do
+  [[ -f "$stage/$file" && ! -L "$stage/$file" && -s "$stage/$file" ]]
+  ln -T -- "$stage/$file" "$evidence/$(basename -- "$file")"
+done
+(
+  cd "$evidence"
+  LC_ALL=C sha256sum -- *.json *.tar > SHA256SUMS
+  sha256sum --check --strict --quiet SHA256SUMS
+)
 mv -T -- "$stage/publish" "$output"
+published=1

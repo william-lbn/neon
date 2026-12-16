@@ -238,7 +238,7 @@ impl Cluster {
         Ok(())
     }
 
-    fn start(&mut self) -> Result<()> {
+    pub(crate) fn start(&mut self) -> Result<()> {
         // pg_ctl观察超时也可能已经启动，先保守登记，Drop总会尝试关闭本临时集群。
         self.started = true;
         self.command(
@@ -256,7 +256,7 @@ impl Cluster {
         )
     }
 
-    pub(crate) fn restart(&mut self) -> Result<()> {
+    pub(crate) fn stop(&mut self) -> Result<()> {
         self.command(
             "pg_ctl",
             &[
@@ -269,6 +269,11 @@ impl Cluster {
             ],
         )?;
         self.started = false;
+        Ok(())
+    }
+
+    pub(crate) fn restart(&mut self) -> Result<()> {
+        self.stop()?;
         self.start()
     }
 

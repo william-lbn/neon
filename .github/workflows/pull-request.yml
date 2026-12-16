@@ -45,7 +45,7 @@ jobs:
       - name: Install host build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex pkg-config libcurl4-openssl-dev libssl-dev openssl clang libipc-run-perl libio-pty-perl
+          sudo apt-get install -y build-essential bison flex pkg-config libcurl4-openssl-dev libssl-dev openssl clang libclang-dev jq libipc-run-perl libio-pty-perl
       - name: Build asserted PG17 with deterministic injection points
         run: |
           make -j4 postgres-v17 POSTGRES_VERSIONS=v17 \
@@ -58,6 +58,20 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
         run: bash ci/test-dsg-neon-extension.sh "$GITHUB_WORKSPACE/build/dsga-pg/v17" "$GITHUB_WORKSPACE/build/dsga-install/v17"
+      - name: Check the v17 extension and the native v17 WAL proposer Rust bridge
+        run: |
+          set -euo pipefail
+          bash ci/test-dsg-wal-pgxs.sh v17 build/dsga-install/v17 build/dsga-pg/v17/dsga-neon-extensions/neon build/wal-pgxs
+          jq -e '.installedVerified == true' build/wal-pgxs/result.json
+          # postgres_ffi also requires the other four PG header sets.
+          git submodule update --init --depth 1 vendor/postgres-v{14,15,16,18}
+          python3 ci/compute.py validate --source-ref HEAD --require-pg-checkout v14 --require-pg-checkout v15 \
+            --require-pg-checkout v16 --require-pg-checkout v17 --require-pg-checkout v18
+          make -j2 postgres-headers POSTGRES_VERSIONS='v14 v15 v16 v18' \
+            BUILD_DIR="$GITHUB_WORKSPACE/build/wal-headers" \
+            POSTGRES_INSTALL_DIR="$GITHUB_WORKSPACE/build/dsga-install" \
+            PG_CONFIGURE_OPTS='--without-icu --without-readline --without-zlib'
+          CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-false}" python3 ci/check-dsg-wal-static.py build/dsga-install build/wal-static
       - name: Run native regression and TAP with dynamic mode off and on
         run: bash ci/test-dsg-postgres-world.sh "$GITHUB_WORKSPACE/build/dsga-pg/v17" "$GITHUB_WORKSPACE/build/dsga-install/v17"
       - name: Exercise real DSGA Rust sessions and Compute HTTP control
@@ -74,9 +88,37 @@ jobs:
   dsga-pg18:
     if: github.event_name == 'pull_request'
     name: PostgreSQL 18 DSGA native kernel gate
-    uses: william-lbn/postgres/.github/workflows/build.yml@47f4ff0d390996bffeaa6a14aa58ea6c29637855
+    uses: william-lbn/postgres/.github/workflows/build.yml@5e9aab708325dc5d30f93836ac3f45be55af8da7
     with:
-      source_sha: 47f4ff0d390996bffeaa6a14aa58ea6c29637855
+      source_sha: 5e9aab708325dc5d30f93836ac3f45be55af8da7
+
+  # The upstream PG18 job checks the kernel alone. Validate this PR's extension here.
+  dsga-pg18-extension:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and check the pinned PG18 Neon extension
+        run: |
+          set -euo pipefail
+          git submodule update --init --depth 1 vendor/postgres-v18
+          python3 ci/compute.py validate --source-ref HEAD --require-pg-checkout v18
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex pkg-config libcurl4-openssl-dev libssl-dev clang libclang-dev jq
+          make -j2 postgres-v18 POSTGRES_VERSIONS=v18 \
+            BUILD_DIR="$GITHUB_WORKSPACE/build/dsga-pg" \
+            POSTGRES_INSTALL_DIR="$GITHUB_WORKSPACE/build/dsga-install" \
+            PG_CONFIGURE_OPTS='--without-icu --without-readline --without-zlib --enable-debug --enable-cassert --enable-depend'
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          make -j1 -C pgxn install-compute PG_CONFIG="$GITHUB_WORKSPACE/build/dsga-install/v18/bin/pg_config" \
+            CARGO_BUILD_FLAGS=--locked CARGO_PROFILE= NEON_CARGO_ARTIFACT_TARGET_DIR="$CARGO_TARGET_DIR/debug"
+          bash ci/test-dsg-wal-pgxs.sh v18 build/dsga-install/v18 pgxn/neon build/wal-pgxs
+          jq -e '.installedVerified == true' build/wal-pgxs/result.json
 
   dsga-unified-release:
     needs: contracts
@@ -86,7 +128,8 @@ jobs:
       contents: write
       actions: read
       packages: write
-    uses: william-lbn/neon/.github/workflows/dsga-release.yml@338374c3e7be81ef66124533b6992d00dfaddaaa
+    # 同仓定义来自本次事件提交，与源码锁检查使用同一编排。
+    uses: ./.github/workflows/dsga-release.yml
     with:
       arch: amd64
       normal_guest: false

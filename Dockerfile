@@ -135,6 +135,10 @@ RUN  --mount=type=secret,uid=1000,id=SUBZERO_ACCESS_TOKEN \
       --locked --release \
     && mold -run make -j 2 -s neon-pg-ext
 
+# This stage owns all five locked header trees. Keep the fresh test target
+# out of both the final runtime and the cargo-chef dependency cache.
+RUN CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-false}" python3 ci/check-dsg-wal-static.py pg_install build/wal-static
+
 # Assemble the final image
 FROM $BASE_IMAGE_SHA
 WORKDIR /data

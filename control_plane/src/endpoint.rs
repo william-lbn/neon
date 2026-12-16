@@ -1151,10 +1151,22 @@ impl Endpoint {
             let port = self.external_http_address.port();
             let url = format!("http://{ip}:{port}/terminate?mode=immediate");
             let token = self.generate_jwt(Some(ComputeClaimsScope::Admin))?;
-            let request = reqwest::Client::new().post(url).bearer_auth(token);
-            let response = request.send().await.context("/terminate")?;
-            let text = response.text().await.context("/terminate result")?;
-            serde_json::from_str(&text).with_context(|| format!("deserializing {text}"))?
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| anyhow!("cannot build termination client"))?;
+            let response = client
+                .post(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|_| anyhow!("termination request failed"))?;
+            check_termination_status(response.status())?;
+            let body = response
+                .bytes()
+                .await
+                .map_err(|_| anyhow!("termination response unavailable"))?;
+            parse_termination_receipt(self.mode, &body)?
         } else {
             self.pg_ctl(&["-m", &mode.to_string(), "stop"], &None)?;
             TerminateResponse { lsn: None }
@@ -1297,4 +1309,106 @@ pub fn tenant_locate_response_to_conn_info(
         shards,
         prefer_protocol: PageserverProtocol::default(),
     })
+}
+
+// Accept only the original endpoint's completed or already-completed reply.
+// A transport failure or an error body must never advance stop or destroy.
+fn check_termination_status(status: reqwest::StatusCode) -> Result<()> {
+    if !matches!(status.as_u16(), 200 | 201) {
+        bail!("termination not confirmed (HTTP {})", status.as_u16());
+    }
+    Ok(())
+}
+
+fn parse_termination_receipt(mode: ComputeMode, body: &[u8]) -> Result<TerminateResponse> {
+    // TerminateResponse alone accepts missing Option fields and ignores
+    // "error". Require the actual one-field object, including explicit null.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        lsn: serde_json::Value,
+    }
+
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        bail!("expected termination receipt");
+    }
+    let receipt: Receipt =
+        serde_json::from_slice(body).map_err(|_| anyhow!("invalid termination receipt"))?;
+    let lsn = match receipt.lsn {
+        serde_json::Value::Null if mode != ComputeMode::Primary => None,
+        serde_json::Value::String(text) => {
+            let valid_word =
+                |s: &str| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
+            if !text
+                .split_once('/')
+                .is_some_and(|(hi, lo)| valid_word(hi) && valid_word(lo))
+            {
+                bail!("invalid termination LSN");
+            }
+            let value =
+                utils::lsn::Lsn::from_str(&text).map_err(|_| anyhow!("invalid termination LSN"))?;
+            if !value.is_valid() {
+                bail!("invalid termination LSN");
+            }
+            Some(value)
+        }
+        _ => bail!("missing or invalid termination LSN"),
+    };
+    Ok(TerminateResponse { lsn })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use utils::lsn::Lsn;
+
+    #[test]
+    fn termination_requires_success_status() {
+        for code in [200, 201, 202, 204, 301, 307, 400, 412, 500, 503] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            assert_eq!(
+                check_termination_status(status).is_ok(),
+                code == 200 || code == 201
+            );
+        }
+    }
+
+    #[test]
+    fn termination_rejects_error_envelopes() {
+        for body in [
+            "",
+            "{}",
+            r#"["1/2"]"#,
+            r#"{"error":"private-marker"}"#,
+            r#"{"lsn":"1/2","error":"private-marker"}"#,
+            r#"{"error":null,"lsn":null}"#,
+            r#"{"lsn":null,"lsn":"1/2"}"#,
+            r#"{"lsn":"private-marker"}"#,
+        ] {
+            for mode in [ComputeMode::Primary, ComputeMode::Replica] {
+                let error = parse_termination_receipt(mode, body.as_bytes())
+                    .err()
+                    .unwrap();
+                assert!(!format!("{error:#}").contains("private-marker"));
+            }
+        }
+    }
+
+    #[test]
+    fn termination_respects_compute_mode() -> Result<()> {
+        for mode in [ComputeMode::Replica, ComputeMode::Static(Lsn(42))] {
+            assert!(
+                parse_termination_receipt(mode, br#"{"lsn":null}"#)?
+                    .lsn
+                    .is_none()
+            );
+        }
+        for value in ["null", "0", r#""0/0""#, r#""+1/2""#, r#""0/100000000""#] {
+            let body = format!(r#"{{"lsn":{value}}}"#);
+            assert!(parse_termination_receipt(ComputeMode::Primary, body.as_bytes()).is_err());
+        }
+        let receipt = parse_termination_receipt(ComputeMode::Primary, br#"{"lsn":"1/A0"}"#)?;
+        assert_eq!(receipt.lsn, Some(Lsn((1_u64 << 32) + 0xA0)));
+        Ok(())
+    }
 }
