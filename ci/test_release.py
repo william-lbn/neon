@@ -194,6 +194,69 @@ class ReleaseContractTests(unittest.TestCase):
         for executable in ("python3 --version", "make --version", "git --version", "mold --version", "jq --version"):
             self.assertIn(executable, release_workflow)
 
+    def _check_workflow_edit(self, name, old, new, *, valid=False):
+        # 每次只变动一个经过定位的片段，保留原文件和 lock。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / ".github/workflows"
+            folder.mkdir(parents=True)
+            for key in ("dsga-release.yml", "pull-request.yml"):
+                text = (dsga_release.ROOT / ".github/workflows" / key).read_text(encoding="utf-8")
+                if key == name:
+                    self.assertEqual(text.count(old), 1)
+                    self.assertNotEqual(old, new)
+                    text = text.replace(old, new)
+                (folder / key).write_text(text, encoding="utf-8")
+            with mock.patch.object(dsga_release, "ROOT", root):
+                if valid:
+                    dsga_release.verify_workflow_pins(self.lock)
+                else:
+                    with self.assertRaises(ValueError):
+                        dsga_release.verify_workflow_pins(self.lock)
+
+    def test_pg_workflows_cannot_exchange_commits(self):
+        pg = self.lock["postgres"]
+        name = "dsga-release.yml"
+        text = (dsga_release.ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+        self.assertEqual((text.count(pg["v17"]), text.count(pg["v18"])), (1, 1))
+        swapped = text.replace(pg["v17"], "@SWAP@").replace(pg["v18"], pg["v17"]).replace("@SWAP@", pg["v18"])
+        self._check_workflow_edit(name, text, swapped)
+
+    def test_workflow_ref_requires_active_unique_job_field(self):
+        pin = self.lock["postgres"]["v17"]
+        use = "    uses: william-lbn/postgres/.github/workflows/build.yml@" + pin
+        stale = use.replace(pin, self.lock["postgres"]["v18"])
+        for value in ("    # " + use.strip() + "\n" + stale, use + "0", use + "\n" + stale,
+                      use + "\n" + stale.replace("uses:", "'uses':"), "    run: |\n      echo " + use.strip(),
+                      "    uses: |\n      " + use.strip(), "    uses: *pg17"):
+            with self.subTest(value=value):
+                self._check_workflow_edit("dsga-release.yml", use, value)
+        self._check_workflow_edit("dsga-release.yml", use, "    # " + stale.strip() + "\n" + use, valid=True)
+
+    def test_workflow_ref_requires_matching_checkout_and_output(self):
+        for arg, out in (("source_sha", "pg17"), ("source_sha", "pg18"), ("source_ref", "autoscaling"),
+                         ("source_sha", "control_plane"), ("helm_sha", "helm")):
+            values = (arg + ": ${{ needs.prepare.outputs." + out + " }}",
+                      out + ": ${{ steps.meta.outputs." + out + " }}")
+            for field in values:
+                with self.subTest(field=field):
+                    self._check_workflow_edit("dsga-release.yml", field, field.replace("outputs." + out, "outputs.tag"))
+
+    def test_pg18_pr_check_and_local_dispatch_require_their_own_source(self):
+        pg = self.lock["postgres"]
+        call = "    uses: ./.github/workflows/dsga-release.yml"
+        for key in ("build.yml@" + pg["v18"], "source_sha: " + pg["v18"], call):
+            with self.subTest(key=key):
+                bad = call.replace("uses: ./", "uses: william-lbn/neon/") + "@main" if key == call else key.replace(pg["v18"], pg["v17"])
+                self._check_workflow_edit("pull-request.yml", key, bad)
+
+    def test_workflow_source_locks_must_be_distinct_and_complete(self):
+        for bad in (self.lock["postgres"]["v17"], "0" * 40, None, self.lock["postgres"]["v18"][:12]):
+            with self.subTest(pin=bad), self.assertRaises(ValueError):
+                lock = copy.deepcopy(self.lock)
+                lock["postgres"]["v18"] = bad
+                dsga_release.verify_workflow_pins(lock)
+
     def test_reusable_workflow_refs_match_the_exact_source_lock(self):
         # Cross-repository workflow code and image source commits are one immutable
         # release contract. The feature-branch dispatcher must call the complete

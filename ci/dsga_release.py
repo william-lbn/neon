@@ -30,19 +30,72 @@ def verify_attempt(tag, arch, allow_legacy=False):
     raise ValueError("Immutable version does not belong to this run/attempt; rerun all jobs")
 
 
+def _workflow_field(text, *path):
+    """只接受仓库现有的两空格分层和单行字段。完整 YAML 语法仍由 actionlint 检查。"""
+    # 发行契约用 python3 -BS 离线执行。逐层限定到当前键的子块，排除注释、
+    # 其他作业及 run 多行脚本中的示例。禁止在受检层用重复键或别名覆盖。
+    lines = [s.rstrip(" ") for s in text.split("\n") if s.strip() and not s.lstrip(" ").startswith("#")]
+    for depth, name in enumerate(path):
+        fields = {}
+        children = None
+        for line in lines:
+            if line.startswith("  "):
+                if children is None:
+                    raise ValueError("Unexpected indentation in workflow binding")
+                children.append(line[2:])
+                continue
+            match = re.fullmatch(r"([a-zA-Z_][a-zA-Z0-9_-]*):(?: +(.+))?", line)
+            if not match or match[1].lower() in fields:
+                raise ValueError("Ambiguous workflow field in " + ".".join(path))
+            children = []
+            fields[match[1].lower()] = (match[1], match[2], children)
+        key, value, lines = fields.get(name.lower(), (None, None, []))
+        if key != name:
+            break
+        if depth + 1 == len(path) and value and not lines:
+            return value
+        if value is not None:
+            break
+    raise ValueError("Missing or non-canonical workflow field " + ".".join(path))
+
+
 def verify_workflow_pins(lock):
-    text = (ROOT / ".github/workflows/dsga-release.yml").read_text()
-    required = [
-        ("william-lbn/autoscaling", "dockerhub.yml", lock["autoscaling_commit"]),
-        ("william-lbn/neon-helm", "dsga-package.yml", lock["helm_commit"]),
-        (lock["control_plane"]["repository"], "dsga-control-artifacts.yml", lock["control_plane"]["commit"]),
-        ("william-lbn/postgres", "build.yml", lock["postgres"]["v17"]),
-        ("william-lbn/postgres", "build.yml", lock["postgres"]["v18"]),
-    ]
-    for repo, workflow, sha in required:
-        expected = f"uses: {repo}/.github/workflows/{workflow}@{sha}"
-        if expected not in text:
-            raise ValueError(f"Reusable workflow differs from pinned source: {repo}/{workflow}/{sha}")
+    folder = ROOT / ".github/workflows"
+    workflow = (folder / "dsga-release.yml").read_text(encoding="utf-8")
+    caller = (folder / "pull-request.yml").read_text(encoding="utf-8")
+    pg = lock["postgres"]
+    if pg["v17"] == pg["v18"]:
+        raise ValueError("PG17 and PG18 must use distinct sources")
+    if (lock["postgres_repository"] != "william-lbn/postgres"
+            or lock["autoscaling_repository"] != "william-lbn/autoscaling"
+            or lock["control_plane"]["repository"] != "william-lbn/control-plane"
+            or lock["helm_repository"] != "william-lbn/neon-helm"):
+        raise ValueError("Workflow source repositories differ from the source lock")
+    # 同一仓库有两条内核线。工作流提交、准备阶段导出的版本和被调用方的
+    # 源码参数必须在同一作业内对应，不能仅检查文件是否含有全部提交号。
+    required = (
+        ("postgres-17", "postgres", "build.yml", pg["v17"], "source_sha", "pg17"),
+        ("postgres-18", "postgres", "build.yml", pg["v18"], "source_sha", "pg18"),
+        ("autoscaling", "autoscaling", "dockerhub.yml", lock["autoscaling_commit"], "source_ref", "autoscaling"),
+        ("control-plane", "control-plane", "dsga-control-artifacts.yml", lock["control_plane"]["commit"],
+         "source_sha", "control_plane"),
+        ("helm", "neon-helm", "dsga-package.yml", lock["helm_commit"], "helm_sha", "helm"),
+    )
+    for job, repo, filename, commit, parameter, output in required:
+        expected = f"william-lbn/{repo}/.github/workflows/{filename}@{commit}"
+        source = "${{ needs.prepare.outputs." + output + " }}"
+        exported = "${{ steps.meta.outputs." + output + " }}"
+        if (not isinstance(commit, str) or not release.SHA.fullmatch(commit) or commit == "0" * 40
+                or _workflow_field(workflow, "jobs", job, "uses") != expected
+                or _workflow_field(workflow, "jobs", job, "with", parameter) != source
+                or _workflow_field(workflow, "jobs", "prepare", "outputs", output) != exported):
+            raise ValueError("Reusable workflow differs from pinned source for " + job)
+        if job == "postgres-18" and (
+                _workflow_field(caller, "jobs", "dsga-pg18", "uses") != expected
+                or _workflow_field(caller, "jobs", "dsga-pg18", "with", "source_sha") != commit):
+            raise ValueError("PG18 PR gate differs from the release source")
+    if _workflow_field(caller, "jobs", "dsga-unified-release", "uses") != "./.github/workflows/dsga-release.yml":
+        raise ValueError("Release dispatcher must use the same checkout")
 
 
 def verify_normal_guest_input_lock(lock, root=ROOT):
