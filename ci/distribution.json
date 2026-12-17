@@ -1,10 +1,10 @@
 {
   "registry": "docker.io/williamluckyli",
   "autoscaling_repository": "william-lbn/autoscaling",
-  "autoscaling_commit": "1a000066f5681e46d2103448175aec4d21e34b80",
+  "autoscaling_commit": "cbd664ac3924375ebbf4307f5be16caea843f397",
   "control_plane": {
     "repository": "william-lbn/control-plane",
-    "commit": "3c94d32a790e1f06525538506d4e3acb8ad324bc",
+    "commit": "713ea5aba9a167074621674618e0d41b84ddac74",
     "images": [
       "control-api",
       "control-web",
@@ -77,5 +77,5 @@
     "ordinary_package_lock_sha256": "20f70bf0e7f50dfacdd9177425b0d1d056e4c0821116cf2a5dc50aa7288a9c49"
   },
   "helm_repository": "william-lbn/neon-helm",
-  "helm_commit": "88df1e7260503cebcd077651d22357a2edfb8004"
+  "helm_commit": "2831c7e5cdf15536a75f7d0da49621d5615feeed"
 }

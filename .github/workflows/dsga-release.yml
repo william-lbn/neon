@@ -109,7 +109,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: william-lbn/autoscaling/.github/workflows/dockerhub.yml@1a000066f5681e46d2103448175aec4d21e34b80
+    uses: william-lbn/autoscaling/.github/workflows/dockerhub.yml@cbd664ac3924375ebbf4307f5be16caea843f397
     with:
       tag: ${{ needs.prepare.outputs.tag }}
       arch: ${{ inputs.arch || 'amd64' }}
@@ -122,7 +122,7 @@ jobs:
     needs: prepare
     permissions:
       contents: read
-    uses: william-lbn/control-plane/.github/workflows/dsga-control-artifacts.yml@3c94d32a790e1f06525538506d4e3acb8ad324bc
+    uses: william-lbn/control-plane/.github/workflows/dsga-control-artifacts.yml@713ea5aba9a167074621674618e0d41b84ddac74
     with:
       source_sha: ${{ needs.prepare.outputs.control_plane }}
       release_tag: ${{ needs.prepare.outputs.tag }}
@@ -537,7 +537,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: william-lbn/neon-helm/.github/workflows/dsga-package.yml@88df1e7260503cebcd077651d22357a2edfb8004
+    uses: william-lbn/neon-helm/.github/workflows/dsga-package.yml@2831c7e5cdf15536a75f7d0da49621d5615feeed
     with:
       helm_sha: ${{ needs.prepare.outputs.helm }}
       release_version: ${{ needs.prepare.outputs.tag }}
