@@ -51,8 +51,7 @@ fn read_wall_ms() -> Option<u64> {
     u64::try_from(now.as_millis()).ok()
 }
 
-// 老 Root 可能忽略时间头。请求发送、头解析和完整响应收取都使用同一个
-// 子截止。即便 future 在一次 poll 内跨过了截止点，也不采信迟到的成功。
+// 老 Root 可能忽略时间头。即便一次 poll 跨过子截止，也不采信迟到的成功。
 fn check_root_reply(
     reply: Response,
     end: tokio::time::Instant,
@@ -65,16 +64,37 @@ fn check_root_reply(
     }
 }
 
+#[derive(Clone, Copy)]
+struct RootTimeoutBody;
+
+fn received_root_reply(
+    reply: Response,
+    end: tokio::time::Instant,
+    receive_end: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> Response {
+    if now >= receive_end && reply.status() == StatusCode::GATEWAY_TIMEOUT {
+        return JsonResponse::error(StatusCode::GATEWAY_TIMEOUT, "resource_unconfirmed");
+    }
+    check_root_reply(reply, end, now)
+}
+
 async fn bounded_root_reply(
     end: tokio::time::Instant,
+    receive_end: tokio::time::Instant,
     call: impl std::future::Future<Output = anyhow::Result<Response>>,
 ) -> anyhow::Result<Response> {
     let timeout = || JsonResponse::error(StatusCode::GATEWAY_TIMEOUT, "resource_unconfirmed");
     if tokio::time::Instant::now() >= end {
         return Ok(timeout());
     }
-    match tokio::time::timeout_at(end, call).await {
-        Ok(result) => Ok(check_root_reply(result?, end, tokio::time::Instant::now())),
+    match tokio::time::timeout_at(receive_end, call).await {
+        Ok(result) => Ok(received_root_reply(
+            result?,
+            end,
+            receive_end,
+            tokio::time::Instant::now(),
+        )),
         Err(_) => Ok(timeout()),
     }
 }
@@ -147,6 +167,18 @@ impl ReadWindow {
         let budget = n - (n / 10).clamp(1, 50);
         Some((budget, wall + budget))
     }
+
+    // Root 耗尽锁等待预算后才能发出 504。最多用既有回程余量的一半接收响应，
+    // 另一半留给 Guest 回传。双时钟都要满足，毫秒余量不足时不追加等待。
+    fn receive_end(
+        self,
+        root_end: tokio::time::Instant,
+        wall_deadline: u64,
+    ) -> tokio::time::Instant {
+        let spare = self.end.saturating_duration_since(root_end).as_millis() as u64;
+        let spare = spare.min(self.wall_end.saturating_sub(wall_deadline));
+        root_end + Duration::from_millis((spare / 2).min(25))
+    }
 }
 
 // 只在两个受限 GET 中记录本次 UDS 调用。Drop 负责区分未结束的取消和到期。
@@ -189,9 +221,8 @@ impl GuestRead {
         }
         self.class = Some(match result {
             Err(_) => "transport",
-            Ok(r) if r.status() == StatusCode::GATEWAY_TIMEOUT && self.status != 504 => {
-                "deadline_exceeded"
-            }
+            // 仅有 Root 响应头时，正文超时仍然是 Guest 本地超时。
+            Ok(r) if r.status() == StatusCode::GATEWAY_TIMEOUT => "deadline_exceeded",
             Ok(r) if !r.status().is_success() => "upstream_status",
             Ok(_) => {
                 self.phase = "completion";
@@ -420,7 +451,7 @@ async fn forward_recorded(
         .header(AUTHORIZATION, bearer)
         .header(CONTENT_TYPE, "application/json")
         .header(http::header::CONNECTION, "close");
-    let mut root_end = None;
+    let mut cutoffs = None;
     if let Some(read) = window {
         let now = tokio::time::Instant::now();
         let clock = read_wall_ms().ok_or_else(|| anyhow::anyhow!("read clock unavailable"))?;
@@ -430,7 +461,8 @@ async fn forward_recorded(
                 "resource_unconfirmed",
             ));
         };
-        root_end = Some(now + Duration::from_millis(budget));
+        let end = now + Duration::from_millis(budget);
+        cutoffs = Some((end, read.receive_end(end, deadline)));
         request = request
             .header(READ_BUDGET, budget.to_string())
             .header(READ_DEADLINE, deadline.to_string());
@@ -486,13 +518,24 @@ async fn forward_recorded(
         if window.is_some() && serde_json::from_slice::<serde_json::Value>(&body).is_err() {
             return audit.invalid();
         }
-        Ok(Response::builder()
+        let mut reply = Response::builder()
             .status(status)
             .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(body))?)
+            .body(Body::from(body))?;
+        if window.is_some() && status == StatusCode::GATEWAY_TIMEOUT {
+            reply.extensions_mut().insert(RootTimeoutBody);
+        }
+        Ok(reply)
     };
-    match root_end {
-        Some(end) => bounded_root_reply(end, call).await,
+    match cutoffs {
+        Some((end, receive_end)) => {
+            let mut reply = bounded_root_reply(end, receive_end, call).await?;
+            // 只有收齐并验证的 Root 504 带有这个内部标记。不得按头部推断来源。
+            if reply.extensions_mut().remove::<RootTimeoutBody>().is_some() {
+                audit.class = Some("upstream_status");
+            }
+            Ok(reply)
+        }
         None => call.await,
     }
 }
@@ -692,9 +735,72 @@ mod read_budget_tests {
         );
     }
 
+    #[test]
+    fn return_time_is_inside_both_original_limits() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        for (mono, wall, extra) in [
+            (5000, 5000, 25),
+            (5000, 400, 20),
+            (400, 5000, 20),
+            (2, 2, 0),
+        ] {
+            let read = ReadWindow {
+                end: start + ms(mono),
+                wall_end: 10000 + wall,
+            };
+            let (budget, deadline) = read.child(start, 10000).unwrap();
+            let work = start + ms(budget);
+            let receive = read.receive_end(work, deadline);
+            assert_eq!(receive, work + ms(extra));
+            assert!(receive < read.end && deadline + extra < read.wall_end);
+        }
+    }
+
+    #[tokio::test]
+    async fn root_deadline_only_allows_a_bounded_rejection_to_return() {
+        let end = Instant::now();
+        let reply_end = end + Duration::from_millis(25);
+        let body = r#"{"error":"resource_unconfirmed","vm_shrink_permit":false}"#;
+        let upstream = || {
+            let mut r = Response::new(Body::from(body));
+            *r.status_mut() = StatusCode::GATEWAY_TIMEOUT;
+            r.extensions_mut().insert(RootTimeoutBody);
+            r
+        };
+        let during = end + Duration::from_millis(1);
+        let real = received_root_reply(upstream(), end, reply_end, during);
+        assert!(real.extensions().get::<RootTimeoutBody>().is_some());
+        assert_eq!(real.into_body().collect().await.unwrap().to_bytes(), body);
+        let late = received_root_reply(upstream(), end, reply_end, reply_end);
+        assert!(late.extensions().get::<RootTimeoutBody>().is_none());
+        let ok = Response::new(Body::empty());
+        let rejected = received_root_reply(ok, end, reply_end, during);
+        assert_eq!(rejected.status(), StatusCode::GATEWAY_TIMEOUT);
+        let mut denial = Response::new(Body::empty());
+        *denial.status_mut() = StatusCode::CONFLICT;
+        let retained = received_root_reply(denial, end, reply_end, during);
+        assert_eq!(retained.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn root_timeout_headers_alone_do_not_confirm_a_body() {
+        let mut audit = GuestRead::new(None, "/dsg/v1/resource/state");
+        audit.status = 504;
+        audit.phase = "body";
+        let end = Instant::now() + Duration::from_millis(50);
+        let until = end + Duration::from_millis(25);
+        let result = bounded_root_reply(end, until, std::future::pending()).await;
+        assert!(Instant::now() >= until, "lost Root response margin");
+        audit.finish(&result);
+        assert_eq!(result.unwrap().status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(audit.class, Some("deadline_exceeded"));
+    }
+
     #[tokio::test]
     async fn expired_root_is_not_polled_and_stalled_body_is_bounded() {
-        let reply = bounded_root_reply(Instant::now(), async {
+        let end = Instant::now();
+        let reply = bounded_root_reply(end, end + Duration::from_secs(1), async {
             panic!("expired call reached Root")
         })
         .await
@@ -703,7 +809,7 @@ mod read_budget_tests {
         let end = Instant::now() + Duration::from_millis(5);
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            bounded_root_reply(end, std::future::pending()),
+            bounded_root_reply(end, end, std::future::pending()),
         )
         .await
         .unwrap()
