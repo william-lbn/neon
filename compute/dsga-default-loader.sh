@@ -3,7 +3,7 @@
 set -euo pipefail
 test "$#" = 3
 test "$1" = default-loader-v1
-test "$2" = v17
+case "$2" in v17|v18) ;; *) exit 1 ;; esac
 test "$3" = amd64
 test "$(id -u)" = 0
 test -f /usr/local/bin/postgres
@@ -12,7 +12,7 @@ test ! -L /etc/ld.so.preload
 
 # 原ldconfig优先选择/usr/local/lib的Neon libpq等。移除cache后，默认目录必须
 # 仍选择同字节的核心ABI；复制到独立只读核心目录，不能指向postgres可替换的目录。
-core=/usr/lib/x86_64-linux-gnu/neon-pg17-core
+core="/usr/lib/x86_64-linux-gnu/neon-pg${2#v}-core"
 test ! -e "$core"
 test ! -L "$core"
 install -d -o root -g root -m 0755 "$core"

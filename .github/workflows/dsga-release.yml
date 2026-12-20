@@ -310,6 +310,7 @@ jobs:
     with:
       source_commit: ${{ needs.prepare.outputs.source_commit }}
       profile: ${{ matrix.profile }}
+      normal_guest: ${{ inputs.normal_guest }}
       pg: ${{ matrix.pg }}
       debian: ${{ matrix.debian }}
       tag: ${{ needs.prepare.outputs.tag }}

@@ -6,6 +6,10 @@ on:
         type: string
         required: false
         default: ""
+      normal_guest:
+        type: boolean
+        required: false
+        default: false
       profile:
         type: string
         required: false
@@ -40,6 +44,9 @@ env:
   PG: ${{ inputs.pg }}
   DEBIAN: ${{ inputs.debian }}
   ARCH: ${{ inputs.arch }}
+  # NativeBirth rejects DT_RUNPATH on postgres. Select the same loader before
+  # pg-build and during assembly, independently of the extension profile.
+  DSGA_RUNTIME_PROFILE: ${{ inputs.normal_guest && inputs.arch == 'amd64' && (inputs.pg == 'v17' || inputs.pg == 'v18') && 'default-loader-v1' || 'legacy' }}
 jobs:
   dependencies:
     runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
@@ -80,6 +87,7 @@ jobs:
             bash ci/registry-build.sh docker buildx build . --file compute.ci.Dockerfile --target "$stage" --push \
               --platform "linux/$ARCH" --tag "$image" --metadata-file "metadata/$stage.json" \
               --build-arg "PG_VERSION=$PG" --build-arg "DEBIAN_VERSION=$DEBIAN" --build-arg "BUILD_TAG=$TAG" \
+              --build-arg "DSGA_RUNTIME_PROFILE=$DSGA_RUNTIME_PROFILE" \
               --build-arg BUILD_JOBS=2 --build-arg "GIT_VERSION=$GITHUB_SHA" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --cache-from "type=registry,ref=$cache" \
@@ -136,6 +144,7 @@ jobs:
           bash ci/registry-build.sh docker buildx build . --file compute.ci.Dockerfile --target payload --push \
             --platform "linux/$ARCH" --tag "$image" --metadata-file metadata.json \
             --build-arg "PG_VERSION=$PG" --build-arg "DEBIAN_VERSION=$DEBIAN" --build-arg "BUILD_TAG=$TAG" \
+            --build-arg "DSGA_RUNTIME_PROFILE=$DSGA_RUNTIME_PROFILE" \
             --build-arg BUILD_JOBS=2 --build-arg "GIT_VERSION=$GITHUB_SHA" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --cache-from "type=registry,ref=$cache" \
@@ -188,6 +197,7 @@ jobs:
             bash ci/registry-build.sh docker buildx build . --file compute.ci.Dockerfile --target "$target" --push \
               --platform "linux/$ARCH" --tag "$image" --metadata-file "$target.json" \
               --build-arg "PG_VERSION=$PG" --build-arg "DEBIAN_VERSION=$DEBIAN" --build-arg "BUILD_TAG=$TAG" \
+              --build-arg "DSGA_RUNTIME_PROFILE=$DSGA_RUNTIME_PROFILE" \
               --build-arg "EXTENSIONS=$extensions" --build-arg BUILD_JOBS=2 --build-arg "GIT_VERSION=$GITHUB_SHA" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \

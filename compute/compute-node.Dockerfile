@@ -210,7 +210,8 @@ RUN cd postgres && \
     case "${DSGA_RUNTIME_PROFILE}" in \
       legacy) ;; \
       default-loader-v1) \
-        test "${PG_VERSION}" = v17 && test "${TARGETARCH}" = amd64 && \
+        case "${PG_VERSION}" in v17|v18) ;; *) exit 1 ;; esac && \
+        test "${TARGETARCH}" = amd64 && \
         export CONFIGURE_CMD="${CONFIGURE_CMD} --disable-rpath"; \
         ;; \
       *) echo "unsupported DSGA runtime profile" >&2; exit 1 ;; \

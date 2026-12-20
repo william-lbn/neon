@@ -602,6 +602,54 @@ class ReleaseContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dsga_release.verify_attempt(self.tag, "arm64")
 
+    def test_normal_guest_selects_native_loader_only_for_supported_targets(self):
+        flows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        caller = (flows / "dsga-release.yml").read_text().split("\n  compute:\n", 1)[1].split("\n    secrets:", 1)[0]
+        self.assertIn("uses: ./.github/workflows/_compute-images.yml", caller)
+        self.assertIn("      normal_guest: ${{ inputs.normal_guest }}\n", caller)
+        workflow = (flows / "_compute-images.yml").read_text()
+        self.assertIn("      normal_guest:\n        type: boolean\n        required: false\n        default: false\n", workflow)
+        # Check the expression structure and its literals across the release matrix.
+        selector = re.search(
+            r"^  DSGA_RUNTIME_PROFILE: \$\{\{ inputs\.normal_guest && inputs\.arch == '(\w+)' && "
+            r"\(inputs\.pg == '(v\d+)' \|\| inputs\.pg == '(v\d+)'\) && '([\w-]+)' \|\| '([\w-]+)' \}\}$",
+            workflow, re.MULTILINE)
+        self.assertIsNotNone(selector)
+        arch, first, second, enabled, disabled = selector.groups()
+        for row in compute.postgres_matrix()["include"]:
+            pg = row["pg"]
+            for normal in (False, True):
+                for platform in ("amd64", "arm64"):
+                    with self.subTest(normal=normal, platform=platform, pg=pg):
+                        selected = enabled if normal and platform == arch and pg in (first, second) else disabled
+                        native = normal and platform == "amd64" and pg in ("v17", "v18")
+                        self.assertEqual(selected, "default-loader-v1" if native else "legacy")
+
+    def test_loader_profile_reaches_each_build_and_both_docker_stages(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/_compute-images.yml").read_text()
+        argument = '--build-arg "DSGA_RUNTIME_PROFILE=$DSGA_RUNTIME_PROFILE"'
+        for job in ("dependencies", "extensions", "assemble"):
+            steps = re.split(r"^  [\w-]+:\n", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1, flags=re.M)[0]
+            commands = [line for line in steps.replace("\\\n", " ").splitlines() if "docker buildx build " in line]
+            self.assertEqual(len(commands), 1, job)
+            self.assertEqual(commands[0].count("DSGA_RUNTIME_PROFILE="), 1, job)
+            self.assertIn(argument, commands[0], job)
+        header, stages = compute.stages()
+        self.assertIn("ARG DSGA_RUNTIME_PROFILE=legacy\n", header)
+        build = stages["pg-build"]
+        self.assertIn("ARG DSGA_RUNTIME_PROFILE\n", build)
+        self.assertIn('case "${PG_VERSION}" in v17|v18) ;; *) exit 1 ;; esac', build)
+        self.assertIn('test "${TARGETARCH}" = amd64 &&', build)
+        self.assertIn('export CONFIGURE_CMD="${CONFIGURE_CMD} --disable-rpath"', build)
+        self.assertIn("ARG DSGA_RUNTIME_PROFILE\n", stages["runtime"])
+        self.assertIn('/bin/bash /tmp/neon-dsga-default-loader.sh "${DSGA_RUNTIME_PROFILE}" "${PG_VERSION}" "${TARGETARCH}"',
+                      stages["runtime"])
+        loader = (root / "compute/dsga-default-loader.sh").read_text()
+        self.assertIn('case "$2" in v17|v18) ;; *) exit 1 ;; esac', loader)
+        self.assertIn('test "$3" = amd64', loader)
+        self.assertIn('core="/usr/lib/x86_64-linux-gnu/neon-pg${2#v}-core"', loader)
+
     def test_pg18_core_does_not_schedule_third_party_rust_stages(self):
         self.assertEqual(compute.runtime_targets("v18"), ["runtime"])
         self.assertEqual(compute.runtime_targets("v17"), ["runtime", "extension-tests"])
