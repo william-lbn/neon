@@ -14,6 +14,28 @@ import release
 import test_release
 
 
+class GuestBaseTests(unittest.TestCase):
+    def test_guest_base_preserves_core_copies_and_checks_first_hit(self):
+        root = Path(__file__).resolve().parent
+        recipe = (root / "normal-guest-base.Dockerfile").read_text()
+        source = "/usr/lib/x86_64-linux-gnu/neon-pg${POSTGRES_MAJOR}-core/"
+        install = f"COPY --chown=0:0 --from=compute {source} {source}"
+        self.assertEqual(recipe.count(install), 1)
+        self.assertIn('case "$POSTGRES_MAJOR" in 17|18)', recipe)
+        self.assertIn('"$sys/neon-pg17-core" "$sys/neon-pg18-core"', recipe)
+        self.assertIn('test "$POSTGRES_MAJOR" = 18; test "$name" = libpq.so.5; test -f "$link"', recipe)
+        self.assertIn('test "${src%/*}" = /usr/local/lib', recipe)
+        order = [recipe.index(token) for token in (
+            '/usr/local/ /usr/local/', install, 'test ! -L "$copy"', '"$bb" cmp "$src" "$core/$name"',
+            '"$bb" ln -s "$core/$name" "$link"', 'for dir in "$early" "$sys" /lib /usr/lib',
+            'test "$hit" = "$core/$name"', 'test -f "$core/libpq.so.5"', 'LABEL org.opencontainers.image.revision=',
+        )]
+        self.assertEqual(order, sorted(order))
+        for major in ("17", "18"):
+            self.assertIn("neon-pg" + major + "-core/", source.replace("${POSTGRES_MAJOR}", major))
+        self.assertNotIn("COPY --from=compute /usr/lib/ /usr/lib/", recipe)
+
+
 class NormalReleaseTests(unittest.TestCase):
     def setUp(self):
         self.base = test_release.ReleaseContractTests()

@@ -191,7 +191,7 @@ jobs:
           if [[ "$profile" == dsga-core ]]; then extensions=none; fi
           for target in $(python3 ci/compute.py runtime-targets --pg "$PG"); do
             if [ "$target" = runtime ]; then name="compute-node-$PG"; else name="neon-test-extensions-$PG"; fi
-            python3 ci/compute.py render --pg "$PG" --target "$target" --output compute.ci.Dockerfile
+            python3 ci/compute.py render --pg "$PG" --target "$target" --runtime-profile "$DSGA_RUNTIME_PROFILE" --output compute.ci.Dockerfile
             image="$REGISTRY/$name:$TAG"
             cache="$STAGE_REGISTRY/neon-compute-build-$PG:cache-$ARCH-$target"
             bash ci/registry-build.sh docker buildx build . --file compute.ci.Dockerfile --target "$target" --push \

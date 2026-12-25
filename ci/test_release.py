@@ -650,6 +650,43 @@ class ReleaseContractTests(unittest.TestCase):
         self.assertIn('test "$3" = amd64', loader)
         self.assertIn('core="/usr/lib/x86_64-linux-gnu/neon-pg${2#v}-core"', loader)
 
+    def test_guest_library_source_follows_the_exact_postgis_stage(self):
+        _, blocks = compute.stages()
+        block = blocks["runtime"]
+        flow = (Path(__file__).resolve().parents[1] / ".github/workflows/_compute-images.yml").read_text()
+        self.assertEqual(flow.count('--runtime-profile "$DSGA_RUNTIME_PROFILE"'), 1)
+        self.assertNotIn("libSFCGAL.so*", block)
+        with tempfile.TemporaryDirectory() as d:
+            receipt = Path(d, "postgis.json")
+            stage = {"kind": "compute-stage", "pg": "v17", "aliases": ["postgis-build", "postgis-src"],
+                     "image": "ghcr.io/william-lbn/neon-compute-build-v17:" + self.tag + "-postgis-build",
+                     "digest": "sha256:" + "a" * 64, "architecture": "linux/amd64",
+                     "source_repository": "william-lbn/neon", "source_commit": self.neon, "execution": self.execution}
+            receipt.write_text(json.dumps(stage))
+            def render(pg="v17"):
+                receipts = {}
+                images = compute.records(d, receipts=receipts)
+                return compute.guest_runtime(block, pg, images, receipts, self.tag, self.neon, self.execution)
+            self.assertEqual(render("v18"), block)
+            self.assertEqual(render(), block.replace(compute.LOADER_COPY, compute.SFCGAL_COPY + compute.LOADER_COPY))
+            for key, value in (("source_commit", "1" * 40), ("architecture", "linux/arm64"), ("execution", None),
+                               ("pg", "v18"), ("image", "other"), ("digest", "sha256:" + "0" * 64)):
+                with self.subTest(key=key):
+                    receipt.write_text(json.dumps(dict(stage, **{key: value})))
+                    with self.assertRaises(ValueError):
+                        render()
+            receipt.write_text(json.dumps(stage))
+            Path(d, "duplicate.json").write_text(json.dumps(stage))
+            with self.assertRaises(ValueError):
+                render()
+
+    def test_guest_library_protection_precedes_loader_copy(self):
+        loader = (Path(__file__).resolve().parents[1] / "compute/dsga-default-loader.sh").read_text()
+        for operation in ("chown -h 0:0 .", 'chown -h 0:0 "$lib"', 'test "${target%/*}" = /usr/local/lib',
+                          "ln -sT libSFCGAL.so.1.4.1 libSFCGAL.so.1", "ln -sT libSFCGAL.so.1 libSFCGAL.so"):
+            self.assertLess(loader.index(operation), loader.index("install -d -o root"))
+        self.assertNotIn("chown -R", loader)
+
     def test_pg18_core_does_not_schedule_third_party_rust_stages(self):
         self.assertEqual(compute.runtime_targets("v18"), ["runtime"])
         self.assertEqual(compute.runtime_targets("v17"), ["runtime", "extension-tests"])

@@ -29,10 +29,81 @@ RUN --network=none set -eu; \
     test -f "$seed"; \
     test ! -L "$seed"; \
     /neonvm/bin/busybox rm -rf /usr/local
+# A stale core must not be merged with the libraries of this release.
+RUN --network=none set -eu; \
+    case "$POSTGRES_MAJOR" in 17|18) ;; *) exit 1 ;; esac; \
+    bb=/neonvm/bin/busybox; \
+    sys=/usr/lib/x86_64-linux-gnu; \
+    for p in /usr /etc; do \
+        test -d "$p"; test ! -L "$p"; \
+    done; \
+    for p in /usr/lib "$sys"; do \
+        test ! -L "$p"; \
+        if [ ! -e "$p" ]; then "$bb" mkdir -m 0755 "$p"; fi; \
+        test -d "$p"; \
+    done; \
+    for p in "$sys/neon-pg17-core" "$sys/neon-pg18-core" /etc/ld.so.cache /etc/ld.so.preload; do \
+        test ! -e "$p"; test ! -L "$p"; \
+    done; \
+    for p in /lib "$sys" /lib/x86_64-linux-gnu /usr/lib /lib64 /usr/lib64; do \
+        test ! -e "$p/glibc-hwcaps"; test ! -L "$p/glibc-hwcaps"; \
+    done; \
+    "$bb" mkdir -m 0755 "$sys/neon-pg${POSTGRES_MAJOR}-core"
 # The Builder independently reads the root and replaces the original NativeBirth seed.
 # /usr/local belongs to the exact runtime image for the selected PG major.
 # The old carrier contributes the locked ordinary system and launcher only.
 COPY --chown=0:0 --from=compute /usr/local/ /usr/local/
+# Keep the immutable copies outside /usr/local, just like the Compute image.
+# COPY of a symlink as the last source component can dereference it. Recreate
+# each absolute alias by name, then verify the first hit with the Guest order.
+COPY --chown=0:0 --from=compute /usr/lib/x86_64-linux-gnu/neon-pg${POSTGRES_MAJOR}-core/ /usr/lib/x86_64-linux-gnu/neon-pg${POSTGRES_MAJOR}-core/
+RUN --network=none set -eu; \
+    bb=/neonvm/bin/busybox; \
+    sys=/usr/lib/x86_64-linux-gnu; \
+    core="$sys/neon-pg${POSTGRES_MAJOR}-core"; \
+    early=/lib/x86_64-linux-gnu; \
+    test -d "$core"; test ! -L "$core"; \
+    test "$("$bb" stat -c '%u:%g:%a' "$core")" = 0:0:755; \
+    test "$("$bb" readlink -f /usr/local/lib)" = /usr/local/lib; \
+    for copy in "$core"/* "$core"/.[!.]* "$core"/..?*; do \
+        if [ ! -e "$copy" ] && [ ! -L "$copy" ]; then continue; fi; \
+        name=${copy##*/}; \
+        case "$name" in *[!a-zA-Z0-9_.+-]*) exit 1 ;; lib*.so*) ;; *) exit 1 ;; esac; \
+        test -f "$copy"; test ! -L "$copy"; \
+        test "$("$bb" stat -c '%u:%g:%a:%h' "$copy")" = 0:0:644:1; \
+        test -f "/usr/local/lib/$name"; \
+    done; \
+    for file in /usr/local/lib/lib*.so*; do \
+        name=${file##*/}; \
+        case "$name" in *[!a-zA-Z0-9_.+-]*) exit 1 ;; esac; \
+        src=$("$bb" readlink -f "$file"); \
+        test "${src%/*}" = /usr/local/lib; \
+        test -f "$core/$name"; \
+        "$bb" cmp "$src" "$core/$name"; \
+        for dir in "$sys" "$early"; do \
+            link="$dir/$name"; \
+            if [ "$dir" = "$early" ]; then \
+                if [ ! -e "$link" ] && [ ! -L "$link" ]; then continue; fi; \
+                resolved=$("$bb" readlink -f "$dir"); \
+                if [ "$resolved" = "$sys" ]; then continue; fi; \
+                test "$resolved" = "$early"; \
+            fi; \
+            if [ -e "$link" ] || [ -L "$link" ]; then \
+                test "$POSTGRES_MAJOR" = 18; test "$name" = libpq.so.5; test -f "$link"; \
+                "$bb" rm -f "$link"; \
+            fi; \
+            "$bb" ln -s "$core/$name" "$link"; \
+            test "$("$bb" readlink "$link")" = "$core/$name"; \
+        done; \
+        hit=; \
+        for dir in "$early" "$sys" /lib /usr/lib; do \
+            if [ -e "$dir/$name" ] || [ -L "$dir/$name" ]; then \
+                hit=$("$bb" readlink -f "$dir/$name"); break; \
+            fi; \
+        done; \
+        test "$hit" = "$core/$name"; \
+    done; \
+    test -f "$core/libpq.so.5"
 COPY --chown=0:0 --chmod=0755 --from=daemon /neonvmd /neonvm/bin/neonvmd
 COPY --chown=0:0 --chmod=4755 --from=daemon /dsga-resource-guard /neonvm/bin/dsga-resource-guard
 

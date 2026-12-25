@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 
 from source_lock import prepare_postgres_source_context, validate_postgres_sources
+from normal_release import unique_object, digest as valid_digest
 from release import DSGA_VERSION, validate_current_execution
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -75,10 +76,10 @@ def extension_targets():
     return list(dict.fromkeys(re.findall(r"^COPY\s+--from=([\w-]+)", blocks["extensions-all"], re.M)))
 
 
-def records(directory):
+def records(directory, *, receipts=None):
     result = {}
     for path in sorted(pathlib.Path(directory).rglob("*.json")):
-        item = json.loads(path.read_text())
+        item = json.loads(path.read_text(), object_pairs_hook=unique_object)
         if item.get("kind") != "compute-stage":
             continue
         for alias in item["aliases"]:
@@ -87,7 +88,36 @@ def records(directory):
             if key in result and result[key] != value:
                 raise ValueError(f"Conflicting stage {key}: {path}")
             result[key] = value
+            if receipts is not None:
+                receipts.setdefault(key, []).append(item)
     return result
+
+
+# Normal Guest has no loader cache. Use the library from this exact PostGIS
+# payload, not Debian's similarly named package or an expanded wildcard.
+SFCGAL_COPY = ("COPY --from=postgis-build /sfcgal/usr/local/lib/libSFCGAL.so.1.4.1 "
+               "/usr/local/lib/libSFCGAL.so.1.4.1\n")
+LOADER_COPY = "COPY compute/dsga-default-loader.sh /tmp/neon-dsga-default-loader.sh\n"
+
+
+def guest_runtime(block, pg, images, receipts, tag, commit, execution):
+    if pg not in {"v17", "v18"} or block.count(LOADER_COPY) != 1:
+        raise ValueError("Unexpected normal Guest runtime stage")
+    if pg == "v18":
+        return block  # dsga-core does not import the PG17 extension payload.
+    reference = images.get((pg, "postgis-build"))
+    expected = f"ghcr.io/william-lbn/neon-compute-build-v17:{tag}-postgis-build"
+    if not reference or not re.fullmatch(re.escape(expected) + "@sha256:[0-9a-f]{64}", reference):
+        raise ValueError("PG17 requires a digest-pinned PostGIS payload from this release")
+    matches = receipts.get((pg, "postgis-build"), [])
+    if len(matches) != 1:
+        raise ValueError("Ambiguous PostGIS payload")
+    item = matches[0]
+    if (not valid_digest(item["digest"]) or item["image"] + "@" + item["digest"] != reference or item.get("architecture") != "linux/amd64"
+            or item.get("source_repository") != "william-lbn/neon" or item.get("source_commit") != commit
+            or item.get("execution") != execution or not re.fullmatch("[0-9a-f]{40}", commit) or commit == "0" * 40):
+        raise ValueError("PostGIS payload source or execution mismatch")
+    return block.replace(LOADER_COPY, SFCGAL_COPY + LOADER_COPY)
 
 
 def render(args):
@@ -95,7 +125,8 @@ def render(args):
     if profile == "dsga-core" and (args.payload or args.target == "extension-tests"):
         raise ValueError("PG18 dsga-core has no full third-party extension/test image")
     header, blocks = stages()
-    images = records(args.artifacts)
+    receipts = {}
+    images = records(args.artifacts, receipts=receipts)
     output = ["# syntax=docker/dockerfile:1.7\n", header]
     for name, block in blocks.items():
         if (args.pg, name) in images and name != args.target:
@@ -103,6 +134,10 @@ def render(args):
             output.append("ARG PG_VERSION\nARG DEBIAN_VERSION\nARG TARGETARCH\nARG BUILD_JOBS=2\n")
             continue
         if name == "runtime":
+            if args.target == "runtime" and getattr(args, "runtime_profile", "legacy") == "default-loader-v1":
+                tag = os.environ["TAG"]
+                head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                block = guest_runtime(block, args.pg, images, receipts, tag, head, validate_current_execution(tag))
             block = FROM.sub(lambda m: m.group(0) + " AS runtime", block, count=1)
         block = FROM.sub(lambda m: m.group(0) + "\nARG BUILD_JOBS=2", block, count=1)
         if name in {"build-deps", "pgbouncer", "runtime"}:
@@ -232,6 +267,7 @@ def main():
         rendering.add_argument("--" + name, required=True)
     rendering.add_argument("--artifacts", default="artifacts")
     rendering.add_argument("--payload", action="store_true")
+    rendering.add_argument("--runtime-profile", choices=("legacy", "default-loader-v1"), default="legacy")
     recording = sub.add_parser("record")
     for name in ["pg", "target", "image", "metadata", "output"]:
         recording.add_argument("--" + name, required=True)
