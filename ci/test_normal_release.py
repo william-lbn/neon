@@ -46,6 +46,7 @@ class NormalReleaseTests(unittest.TestCase):
         self.package = json.loads(self.package_raw)
         self.assertEqual((len(self.package["inputs"]), len(self.package["files"])), (31, 74))
         self.system = {}
+        self.native = {}
         self.runtime = {"compute_ctl": "1" * 64, "neonvmd": "2" * 64, "dsga_resource_guard": "3" * 64}
         self.images["neonvm-daemon"]["runtime_elf_sha256"] = {k: self.runtime[k] for k in ("neonvmd", "dsga_resource_guard")}
         self.images["vm-builder"]["builder_sha256"] = "4" * 64
@@ -90,6 +91,8 @@ class NormalReleaseTests(unittest.TestCase):
             "protocol_version": 3, "profile_id": "neon-dsga-normal-system-source-v3",
             "declared_image_sha256": base_ref.rsplit(":", 1)[1], "files": files,
         }).encode()
+        self.native[version] = json.dumps({"fixture": version}).encode() + b"\n"
+        native_sha = hashlib.sha256(self.native[version]).hexdigest()
         system_sha = hashlib.sha256(self.system[version]).hexdigest()
         docs = {"assembly-inputs.json": inputs,
                 "base-provenance.json": {"base_image": base_ref, "platform_image": base_ref,
@@ -113,7 +116,7 @@ class NormalReleaseTests(unittest.TestCase):
                              "system_profile": "neon-dsga-normal-system-source-v3", "build_plan_sha256": pinned["build_plan_sha256"],
                              "base_image_sha256": base_ref.rsplit(":", 1)[1], "postgres_major": int(version[1:]),
                              "postgres_elf_sha256": "8" * 64, "runtime_elf_sha256": self.runtime,
-                             "system_manifest_sha256": system_sha, "native_birth_manifest_sha256": "d" * 64}}}
+                             "system_manifest_sha256": system_sha, "native_birth_manifest_sha256": native_sha}}}
         raw = {name: json.dumps(value) for name, value in docs.items()}
         archive_sha = hashlib.sha256(b"synthetic archive fixture").hexdigest()
         receipt = {"kind": "normal-guest-assembly", "protocol_version": 1, "build_mode": normal.MODE,
@@ -121,7 +124,7 @@ class NormalReleaseTests(unittest.TestCase):
                    "packaging_source": self.base.neon, "compute_source": self.base.neon,
                    "guest_autoscaling_source": self.lock["autoscaling_commit"], "postgres_source": self.lock["postgres"][version],
                    "postgres_major": int(version[1:]), "disk_sha256": item["guest_disk"]["sha256"], "kernel_sha256": "5" * 64,
-                   "system_manifest_sha256": system_sha, "native_birth_manifest_sha256": "d" * 64, "runtime_elf_sha256": self.runtime,
+                   "system_manifest_sha256": system_sha, "native_birth_manifest_sha256": native_sha, "runtime_elf_sha256": self.runtime,
                    "files_sha256": {**{name: hashlib.sha256(value.encode()).hexdigest() for name, value in raw.items()}, "guest.oci.tar": archive_sha}}
         return {"assembly_json": json.dumps(receipt), "documents": raw, "archive_sha256": archive_sha}
 
@@ -520,6 +523,123 @@ class NormalReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError): self.base.manifest()
                 self.base.capabilities["normal_kernel"] = copy.deepcopy(original)
 
+    def test_private_pack_retains_verified_root_bindings(self):
+        import argparse
+        import pack_normal_guest as packer
+
+        # 只替代外部工具，走真实的装配、独立回执校验、目录交接和原件复读。
+        cases = (("v17", None), ("v18", None),
+                 ("v17", "native-build.json"), ("v18", "dsga-normal-system-source.json"))
+        for version, changed in cases:
+            with self.subTest(version=version, changed=changed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                docs = {k: json.loads(v) for k, v in self.proof(version)["documents"].items()}
+                inputs = docs["assembly-inputs.json"]
+                if version == "v17":
+                    inputs.pop("base_sources")  # 历史私有输入没有发行工作流的三项引用。
+                builder = root / "vm-builder"
+                builder.write_bytes(b"fixture builder")
+                inputs["builder_sha256"] = packer.file_sha(builder)
+                args = argparse.Namespace(inputs=root / "inputs.json", output=root / "assembly",
+                                          tag="registry.example/neon/guest:private", vm_builder=builder,
+                                          autoscaling_source=root, ordinary_source_root=root,
+                                          ordinary_guard=None, ordinary_guard_build_receipt=None, buildx_builder="test")
+                args.inputs.write_text(json.dumps(inputs))
+                for name in self.package["inputs"]:
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_bytes(b"x")
+                ordinary = json.dumps(docs["ordinary-input-readback.json"]).encode()
+                originals = {"native-build.json": b'{"fixture":true}' + b"\n",
+                             "dsga-normal-system-source.json": self.system[version]}
+                readback = docs["normal-readback.json"]
+                readback["builder_sha256"] = inputs["builder_sha256"]
+                readback["root"]["native_birth_manifest_sha256"] = hashlib.sha256(originals["native-build.json"]).hexdigest()
+                disk = b"fixture disk"
+                readback["oci"]["assets"]["disk.qcow2"][-1]["material"]["sha256"] = hashlib.sha256(disk).hexdigest()
+
+                def run(cmd, **kwargs):
+                    if cmd[0] == "git":
+                        self.assertIn("diff", cmd)
+                    elif "stdout" in kwargs:
+                        kwargs["stdout"].write(ordinary)
+                    else:
+                        self.assertIn("verify-normal-guest-oci", cmd)
+                        Path(cmd[cmd.index("--output") + 1]).write_text(json.dumps(readback))
+
+                def build(builder, dockerfile, context, destination, arguments, options):
+                    dest = Path(destination.split("dest=", 1)[1])
+                    if dockerfile == "normal-guest-disk.Dockerfile":
+                        dest.mkdir()
+                        (dest / "disk.qcow2").write_bytes(disk)
+                        (dest / "ordinary-input-readback.json").write_bytes(ordinary)
+                        for name, raw in originals.items():
+                            (dest / name).write_bytes(raw + (b"\n" if name == changed else b""))
+                    else:
+                        self.assertEqual(dockerfile, "normal-guest-oci.Dockerfile")
+                        dest.write_bytes(b"fixture archive")
+                        Path(options[1]).write_text(json.dumps(docs["oci-metadata.json"]))
+
+                with (mock.patch.object(packer.subprocess, "run", side_effect=run),
+                      mock.patch.object(packer.subprocess, "check_output", side_effect=[
+                          inputs["neon_source"], inputs["guest_autoscaling_source"]]),
+                      mock.patch.object(packer, "verify_base_provenance", return_value=docs["base-provenance.json"]),
+                      mock.patch.object(packer, "docker_build", side_effect=build)):
+                    if changed:
+                        with self.assertRaisesRegex(ValueError, "differs from independent root readback"):
+                            packer.pack(args)
+                        self.assertFalse(args.output.exists())
+                        continue
+                    packer.pack(args)
+                receipt = json.loads(normal.read_bundle(args.output)["assembly_json"])
+                self.assertNotIn("execution", receipt)
+                self.assertNotIn("ordinary_guard", receipt)
+                self.assertFalse(list(root.glob(".normal-guest-*")))
+                for name, raw in originals.items():
+                    self.assertEqual((args.output / name).read_bytes(), raw)
+
+    def test_bundle_requires_original_native_birth_for_both_majors(self):
+        for version, other in (("v17", "v18"), ("v18", "v17")):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                proof = self.proof(version)
+                (root / "assembly-receipt.json").write_text(proof["assembly_json"])
+                for name, raw in proof["documents"].items():
+                    (root / name).write_text(raw)
+                (root / "guest.oci.tar").write_bytes(b"synthetic archive fixture")
+                (root / "dsga-normal-system-source.json").write_bytes(self.system[version])
+                native = root / "native-build.json"
+                with self.assertRaisesRegex(ValueError, "regular files"):
+                    normal.read_bundle(root)
+                original = root / "original"
+                original.write_bytes(self.native[version])
+                native.symlink_to(original)
+                with self.assertRaisesRegex(ValueError, "regular files"):
+                    normal.read_bundle(root)
+                native.unlink()
+                for wrong in (b"", self.native[other], self.native[version] + b"\n"):
+                    native.write_bytes(wrong)
+                    with self.assertRaisesRegex(ValueError, "bounded regular file|native birth manifest digest"):
+                        normal.read_bundle(root)
+                native.write_bytes(self.native[version])
+                self.assertEqual(normal.read_bundle(root), proof)
+
+    def test_native_birth_rejects_one_sided_or_ambiguous_evidence(self):
+        field = "native_birth_manifest_sha256"
+        raw = self.native["v17"]
+        receipt, docs = normal.unpack(self.proof("v17"))
+        normal._native_birth(raw, receipt, docs)
+        for target in (receipt, docs["normal-readback.json"]["root"]):
+            original = target[field]
+            target[field] = hashlib.sha256(self.native["v18"]).hexdigest()
+            with self.assertRaisesRegex(ValueError, "native birth manifest digest"):
+                normal._native_birth(raw, receipt, docs)
+            target[field] = original
+        for malformed in (b'{"x":1,"x":2}', b'{"x":NaN}', b"[]", b"{", b"\xff"):
+            digest = hashlib.sha256(malformed).hexdigest()
+            receipt[field] = docs["normal-readback.json"]["root"][field] = digest
+            with self.assertRaises(ValueError):
+                normal._native_birth(malformed, receipt, docs)
+
     def test_bundle_reads_original_files_and_rejects_symlink_or_partial_json(self):
         proof = self.proof()
         with tempfile.TemporaryDirectory() as directory:
@@ -528,6 +648,7 @@ class NormalReleaseTests(unittest.TestCase):
             for name, raw in proof["documents"].items(): (root / name).write_text(raw)
             (root / "guest.oci.tar").write_bytes(b"synthetic archive fixture")
             (root / "dsga-normal-system-source.json").write_bytes(self.system["v18"])
+            (root / "native-build.json").write_bytes(self.native["v18"])
             system = root / "dsga-normal-system-source.json"
             system.write_bytes(self.system["v17"])
             with self.assertRaisesRegex(ValueError, "manifest digest"):

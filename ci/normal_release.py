@@ -136,6 +136,16 @@ def _ordinary_inputs(observed, pin):
     return package
 
 
+def _native_birth(raw, receipt, docs):
+    # Bind the original NativeBirth bytes to both the mounted root and its receipt.
+    # Semantic validation belongs to the independent disk reader. Keep the raw file private.
+    root = docs["normal-readback.json"].get("root")
+    digest = hashlib.sha256(raw).hexdigest()
+    require(isinstance(root, dict) and digest == root.get("native_birth_manifest_sha256")
+            == receipt.get("native_birth_manifest_sha256"), "native birth manifest digest differs")
+    document(raw.decode("utf-8"))
+
+
 def _ordinary_system(raw, receipt, docs):
     # 仅在 record 阶段读取私有 System3 原件。独立读盘摘要和装配摘要须同时吻合，
     # 发行记录仍只携带原格式的读回凭证，不导出系统清单。
@@ -177,6 +187,7 @@ def read_bundle(directory):
         archive_sha = hashlib.file_digest(stream, "sha256").hexdigest()
     proof = {"assembly_json": assembly, "documents": docs, "archive_sha256": archive_sha}
     receipt, parsed = unpack(proof)
+    _native_birth(_artifact_bytes(read("native-build.json"), 8 << 20), receipt, parsed)
     _ordinary_system(_artifact_bytes(read("dsga-normal-system-source.json"), 8 << 20), receipt, parsed)
     return proof
 

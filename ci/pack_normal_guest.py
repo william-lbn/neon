@@ -338,8 +338,9 @@ def pack(args):
             "--output", str(candidate / "normal-readback.json"),
         ], check=True, cwd=scratch, env={**os.environ, "TMPDIR": str(scratch)})
         receipt = assembly_receipt(candidate, args.tag, inputs, pinned, postgres_source, packaging_source, disk_sha, execution)
-        if execution is not None or replacement is not None:
-            retain_root_bindings(disk, candidate, receipt)
+        # 私有组装也要在临时根盘清理前留存两份原件，供 read_bundle 和后续独立核验。
+        # 摘要来自最终镜像的独立读盘。保留原件不签发发行身份。
+        retain_root_bindings(disk, candidate, receipt)
         if replacement is not None:
             system = read_json((candidate / "dsga-normal-system-source.json").read_bytes())
             ordinary_guard.verify_system(system, inputs, (context / "ordinary-guard").stat().st_size)
