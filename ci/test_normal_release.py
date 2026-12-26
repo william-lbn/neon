@@ -15,6 +15,16 @@ import test_release
 
 
 class GuestBaseTests(unittest.TestCase):
+    def test_guest_root_init_uses_kernel_busybox(self):
+        text = Path(__file__).with_name("normal-guest-oci.Dockerfile").read_text()
+        steps = [line for line in text.splitlines() if line and not line.startswith(("#", " "))]
+        expected = ["ARG BOOT_KERNEL_IMAGE", "FROM ${BOOT_KERNEL_IMAGE} AS kernel-tools", "FROM kernel-tools", "USER 0:0"]
+        for command in ("sh", "mv", "chown", "sysctl"):
+            expected.append("COPY --from=kernel-tools --chown=0:0 --chmod=0555 /bin/cp /bin/" + command)
+        self.assertEqual(steps[:len(expected)], expected)
+        self.assertEqual([line for line in steps[len(expected):] if not line.startswith(("ARG ", "LABEL "))],
+                         ["COPY --chown=0:0 --chmod=0644 disk.qcow2 /disk.qcow2"])
+
     def _carrier_gate(self, major, digest, name="libpq.so.5", replaced=0, target=None):
         # Exercise the exact guard before unlink, using only shell builtins and this source file.
         import subprocess
