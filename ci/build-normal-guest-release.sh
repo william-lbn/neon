@@ -127,13 +127,18 @@ name="vm-compute-node-v$major"
 base_name="normal-guest-base-v$major"
 base_destination="$registry/$base_name:$tag"
 mkdir "$stage/base-context" "$stage/images"
+# Use the same managed clock bytes embedded by the ordinary Guest collector.
+auto=$(jq -er .guest_autoscaling_source "$stage/inputs.json")
+[[ "$(git -C "$autoscaling" --no-replace-objects rev-parse HEAD)" == "$auto" ]]
+git -C "$autoscaling" --no-replace-objects cat-file blob "$auto:vm-builder/files/normal-split/chrony.conf" > "$stage/base-context/chrony.conf"
+[[ "$(sha256sum "$stage/base-context/chrony.conf" | cut -d' ' -f1)" == "6fb61adcfb9123338e0a4fc3c0d604a491dc2d310a1e4134f017c8faf7388f59" ]]
 mkdir -m 0700 -- "$stage/publish"
 docker buildx build --builder "$buildx" --platform linux/amd64 --network=none --provenance=false \
   --build-arg "CARRIER_IMAGE=$(jq -er .carrier "$stage/base-sources.json")" \
   --build-arg "COMPUTE_IMAGE=$(jq -er .compute "$stage/base-sources.json")" \
   --build-arg "DAEMON_IMAGE=$(jq -er .daemon "$stage/base-sources.json")" \
   --build-arg "NEON_SOURCE=$(jq -er .neon_source "$stage/inputs.json")" \
-  --build-arg "AUTOSCALING_SOURCE=$(jq -er .guest_autoscaling_source "$stage/inputs.json")" \
+  --build-arg "AUTOSCALING_SOURCE=$auto" \
   --build-arg "POSTGRES_SOURCE=$(cat "$stage/postgres.commit")" --build-arg "POSTGRES_MAJOR=$major" \
   --build-arg "ORDINARY_PACKAGE_LOCK_SHA256=$(jq -er .normal_guest_inputs.ordinary_package_lock_sha256 ci/distribution.json)" \
   --file ci/normal-guest-base.Dockerfile --tag "$base_destination" --metadata-file "$stage/base-metadata.json" \

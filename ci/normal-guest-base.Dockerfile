@@ -113,9 +113,18 @@ RUN --network=none set -eu; \
         done; \
         test "$hit" = "$core/$name"; \
     done; \
+    for dir in /neonvm /neonvm/config; do \
+        test -d "$dir"; test ! -L "$dir"; \
+    done; \
+    clock=/neonvm/config/chrony.conf; \
+    test ! -L "$clock"; \
+    if [ -e "$clock" ]; then \
+        test -f "$clock"; test "$("$bb" stat -c '%u:%g:%h' "$clock")" = 0:0:1; \
+    fi; \
     test -f "$core/libpq.so.5"
 COPY --chown=0:0 --chmod=0755 --from=daemon /neonvmd /neonvm/bin/neonvmd
 COPY --chown=0:0 --chmod=4755 --from=daemon /dsga-resource-guard /neonvm/bin/dsga-resource-guard
+COPY --chown=0:0 --chmod=0644 chrony.conf /neonvm/config/chrony.conf
 
 LABEL org.opencontainers.image.revision="${NEON_SOURCE}" \
       io.neon.pg.major="${POSTGRES_MAJOR}" \

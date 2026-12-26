@@ -15,6 +15,31 @@ import test_release
 
 
 class GuestBaseTests(unittest.TestCase):
+    def test_base_clock_comes_from_locked_builder(self):
+        root = Path(__file__).resolve().parent
+        script = (root / "build-normal-guest-release.sh").read_text()
+        recipe = (root / "normal-guest-base.Dockerfile").read_text()
+        for text, tokens in (
+            (script, (
+                'auto=$(jq -er .guest_autoscaling_source "$stage/inputs.json")',
+                '[[ "$(git -C "$autoscaling" --no-replace-objects rev-parse HEAD)" == "$auto" ]]',
+                'cat-file blob "$auto:vm-builder/files/normal-split/chrony.conf" > "$stage/base-context/chrony.conf"',
+                'sha256sum "$stage/base-context/chrony.conf"',
+                '6fb61adcfb9123338e0a4fc3c0d604a491dc2d310a1e4134f017c8faf7388f59',
+                'docker buildx build', 'AUTOSCALING_SOURCE=$auto',
+                '--file ci/normal-guest-base.Dockerfile', 'dest=$stage/base.oci.tar" "$stage/base-context"',
+            )),
+            (recipe, (
+                'for dir in /neonvm /neonvm/config;', 'test -d "$dir"; test ! -L "$dir";',
+                'clock=/neonvm/config/chrony.conf', 'test ! -L "$clock"', 'test -f "$clock"',
+                'COPY --chown=0:0 --chmod=0644 chrony.conf /neonvm/config/chrony.conf', 'LABEL org.opencontainers.image.revision=',
+            )),
+        ):
+            positions = [text.index(token) for token in tokens]
+            self.assertEqual(positions, sorted(positions))
+        self.assertEqual([line for line in recipe.splitlines() if line.startswith("COPY ") and "chrony" in line],
+                         ["COPY --chown=0:0 --chmod=0644 chrony.conf /neonvm/config/chrony.conf"])
+
     def test_guest_root_init_uses_kernel_busybox(self):
         text = Path(__file__).with_name("normal-guest-oci.Dockerfile").read_text()
         steps = [line for line in text.splitlines() if line and not line.startswith(("#", " "))]
