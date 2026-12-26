@@ -53,6 +53,8 @@ RUN --network=none set -eu; \
 # /usr/local belongs to the exact runtime image for the selected PG major.
 # The old carrier contributes the locked ordinary system and launcher only.
 COPY --chown=0:0 --from=compute /usr/local/ /usr/local/
+# Both audited carriers already ship one libpq.so.5. Match its major and immutable
+# carrier digest before replacing it in this layer. Reject any second collision.
 # Keep the immutable copies outside /usr/local, just like the Compute image.
 # COPY of a symlink as the last source component can dereference it. Recreate
 # each absolute alias by name, then verify the first hit with the Guest order.
@@ -73,6 +75,7 @@ RUN --network=none set -eu; \
         test "$("$bb" stat -c '%u:%g:%a:%h' "$copy")" = 0:0:644:1; \
         test -f "/usr/local/lib/$name"; \
     done; \
+    replaced=0; \
     for file in /usr/local/lib/lib*.so*; do \
         name=${file##*/}; \
         case "$name" in *[!a-zA-Z0-9_.+-]*) exit 1 ;; esac; \
@@ -89,7 +92,14 @@ RUN --network=none set -eu; \
                 test "$resolved" = "$early"; \
             fi; \
             if [ -e "$link" ] || [ -L "$link" ]; then \
-                test "$POSTGRES_MAJOR" = 18; test "$name" = libpq.so.5; test -f "$link"; \
+                test "$name" = libpq.so.5; test -f "$link"; test "$replaced" = 0; \
+                case "$CARRIER_IMAGE" in ?*@sha256:*) ;; *) exit 1 ;; esac; \
+                case "$POSTGRES_MAJOR:${CARRIER_IMAGE#*@}" in \
+                    17:sha256:a66ce8936bc3b9e50f7360e10f6c8a1a6c55b92e0e6ad2dc6184d61d5b639fd3|\
+                    18:sha256:7e1eacf587249fe2f651bfa8be0409384324af46e97f43241ff72108e0c01a48) ;; \
+                    *) exit 1 ;; \
+                esac; \
+                replaced=1; \
                 "$bb" rm -f "$link"; \
             fi; \
             "$bb" ln -s "$core/$name" "$link"; \

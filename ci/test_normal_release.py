@@ -15,6 +15,37 @@ import test_release
 
 
 class GuestBaseTests(unittest.TestCase):
+    def _carrier_gate(self, major, digest, name="libpq.so.5", replaced=0, target=None):
+        # Exercise the exact guard before unlink, using only shell builtins and this source file.
+        import subprocess
+        recipe = Path(__file__).with_name("normal-guest-base.Dockerfile").read_text()
+        start = recipe.index('test "$name" = libpq.so.5;')
+        stop = recipe.index('replaced=1;', start) + len("replaced=1;")
+        clause = recipe[start:stop].replace("\\\n", "")
+        self.assertNotIn("rm ", clause)
+        self.assertNotIn("$(", clause)
+        guard = 'POSTGRES_MAJOR=$1; CARRIER_IMAGE=$2; name=$3; replaced=$4; link=$5; '
+        args = ["/bin/sh", "-eu", "-c", guard + clause, "carrier-test", str(major),
+                "carrier@sha256:" + digest, name, str(replaced), str(target or Path(__file__))]
+        return subprocess.run(args, check=False, timeout=5, env={"PATH": ""}, capture_output=True).returncode
+
+    def test_libpq_permitted_only_on_its_own_carrier(self):
+        p17 = "a66ce8936bc3b9e50f7360e10f6c8a1a6c55b92e0e6ad2dc6184d61d5b639fd3"
+        p18 = "7e1eacf587249fe2f651bfa8be0409384324af46e97f43241ff72108e0c01a48"
+        for major, allowed, foreign in ((17, p17, p18), (18, p18, p17)):
+            self.assertEqual(self._carrier_gate(major, allowed), 0)
+            self.assertEqual(self._carrier_gate(major, foreign), 1)
+            self.assertEqual(self._carrier_gate(major, "0" * 64), 1)
+
+    def test_libpq_rejects_more_collisions_or_nonfiles(self):
+        for major, digest in ((17, "a66ce8936bc3b9e50f7360e10f6c8a1a6c55b92e0e6ad2dc6184d61d5b639fd3"),
+                              (18, "7e1eacf587249fe2f651bfa8be0409384324af46e97f43241ff72108e0c01a48")):
+            for name in ("libpq.so", "libother.so.5", "libpq.so.5.1"):
+                self.assertEqual(self._carrier_gate(major, digest, name=name), 1)
+            self.assertEqual(self._carrier_gate(major, digest, replaced=1), 1)
+            self.assertEqual(self._carrier_gate(major, digest, target=Path(__file__).parent), 1)
+            self.assertEqual(self._carrier_gate(major, digest, target=Path(__file__) / "absent"), 1)
+
     def test_guest_base_preserves_core_copies_and_checks_first_hit(self):
         root = Path(__file__).resolve().parent
         recipe = (root / "normal-guest-base.Dockerfile").read_text()
@@ -23,7 +54,7 @@ class GuestBaseTests(unittest.TestCase):
         self.assertEqual(recipe.count(install), 1)
         self.assertIn('case "$POSTGRES_MAJOR" in 17|18)', recipe)
         self.assertIn('"$sys/neon-pg17-core" "$sys/neon-pg18-core"', recipe)
-        self.assertIn('test "$POSTGRES_MAJOR" = 18; test "$name" = libpq.so.5; test -f "$link"', recipe)
+        self.assertIn('test "$name" = libpq.so.5; test -f "$link"; test "$replaced" = 0', recipe)
         self.assertIn('test "${src%/*}" = /usr/local/lib', recipe)
         order = [recipe.index(token) for token in (
             '/usr/local/ /usr/local/', install, 'test ! -L "$copy"', '"$bb" cmp "$src" "$core/$name"',
