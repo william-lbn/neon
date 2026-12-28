@@ -112,6 +112,98 @@ class PackNormalGuestTests(unittest.TestCase):
                 "daemon": registry + "/neonvm-daemon@sha256:" + "b" * 64,
                 "carrier": registry + "/carrier-" + str(major) + "@sha256:" + "c" * 64}
 
+    def compact_inputs(self, major=17):
+        return self.inputs | {
+            "postgres_major": major,
+            "guest_autoscaling_source": packer.release.LOCK["autoscaling_commit"],
+            "base_sources": self.base_sources(major),
+            "runtime_elf_sha256": {"compute_ctl": "d" * 64, "neonvmd": "e" * 64,
+                                   "dsga_resource_guard": "f" * 64},
+            "physical_kernel": {"profile_id": "neon-linux-6.12.26-dsga-compact-fixed-v2",
+                                "kernel_release": "6.12.26-neon-dsga-compact-fixed-v2",
+                                "kernel_artifact_sha256": self.inputs["kernel_sha256"],
+                                "kernel_config_sha256": "3" * 64, "kernel_notes_sha256": "4" * 64},
+        }
+
+    def test_compact_both_majors_require_independent_sources(self):
+        for major in (17, 18):
+            inputs = self.compact_inputs(major)
+            self.write_inputs(**inputs)
+            parsed = packer.read_inputs(self.input_path)
+            self.assertEqual(parsed, inputs)
+            self.assertEqual(packer.compact_profile(parsed), inputs["physical_kernel"]["profile_id"])
+            for name in ("base_sources", "runtime_elf_sha256"):
+                with self.subTest(major=major, missing=name), self.assertRaisesRegex(ValueError, "Compact"):
+                    self.write_inputs(**{k: v for k, v in inputs.items() if k != name})
+                    packer.read_inputs(self.input_path)
+
+    def test_compact_refuses_mixed_builds(self):
+        inputs = self.compact_inputs()
+        for change in ({"guest_autoscaling_source": "2" * 40}, {"ordinary_guard": {}},
+                       {"base_sources": self.base_sources(18)}, {"kernel_sha256": "6" * 64},
+                       {"runtime_elf_sha256": {"compute_ctl": "a" * 64}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.write_inputs(**(inputs | change))
+                packer.read_inputs(self.input_path)
+
+    def test_compact_rejects_malformed_bindings(self):
+        inputs = self.compact_inputs()
+        kernel = inputs["physical_kernel"]
+        for change in ({"kernel_notes_sha256": "0" * 64}, {"kernel_config_sha256": None},
+                       {"profile_id": "normal"}, {"profile_id": kernel["profile_id"] + " --other"},
+                       {"kernel_release": ""}, {"extra": "unused"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Compact"):
+                packer.compact_profile(inputs | {"physical_kernel": kernel | change})
+        for bad in (None, [], {k: v for k, v in kernel.items() if k != "kernel_notes_sha256"}):
+            with self.subTest(missing=bad), self.assertRaisesRegex(ValueError, "Compact"):
+                packer.compact_profile(inputs | {"physical_kernel": bad})
+
+    def test_compact_kernel_matches_every_readback_field(self):
+        inputs = self.compact_inputs()
+        kernel = inputs["physical_kernel"]
+        root = {"physical_kernel": kernel.copy()}
+        self.assertEqual(packer.check_kernel_readback(inputs, root),
+                         root | {"physical_kernel_profile": kernel["profile_id"]})
+        for key in kernel:
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "readback"):
+                packer.check_kernel_readback(inputs, {"physical_kernel": kernel | {key: "changed"}})
+        with self.assertRaisesRegex(ValueError, "readback"):
+            packer.check_kernel_readback(inputs, {})
+        with self.assertRaisesRegex(ValueError, "readback"):
+            packer.check_kernel_readback(self.inputs, root)
+        self.assertEqual(packer.check_kernel_readback(self.inputs, {}), {})
+
+    def test_compact_build_and_readback_select_the_same_kernel(self):
+        inputs = self.compact_inputs()
+        profile = inputs["physical_kernel"]["profile_id"]
+        self.assertEqual(packer.kernel_arguments(self.inputs, "private"), ({}, []))
+        self.assertEqual(packer.kernel_arguments(inputs, "private"),
+                         ({"PHYSICAL_KERNEL_PROFILE": profile}, ["--physical-kernel-profile", profile]))
+
+    def test_compact_cannot_take_an_ordinary_release_tag(self):
+        self.write_inputs(**self.compact_inputs())
+        args = argparse.Namespace(inputs=self.input_path, tag="registry.example/neon/guest:0.2.0-dsga.1234.2.amd64")
+        with self.assertRaisesRegex(ValueError, "ordinary release tag"):
+            packer.pack(args)
+
+    def test_compact_retained_system_must_bind_exact_kernel(self):
+        kernel = self.compact_inputs()["physical_kernel"]
+        native = self.root / "native-build.json"
+        native.write_bytes(b"{}")
+        system = self.root / "dsga-normal-system-source.json"
+        for label, contents in (("same", kernel), ("other", kernel | {"kernel_config_sha256": "a" * 64})):
+            target = self.root / label
+            target.mkdir()
+            system.write_text(json.dumps({"kernel": contents}))
+            receipt = {"native_birth_manifest_sha256": packer.file_sha(native),
+                       "system_manifest_sha256": packer.file_sha(system), "physical_kernel": kernel}
+            if label == "same":
+                packer.retain_root_bindings(self.root, target, receipt)
+                self.assertEqual((target / system.name).read_bytes(), system.read_bytes())
+            else:
+                with self.assertRaisesRegex(ValueError, "System3 kernel"):
+                    packer.retain_root_bindings(self.root, target, receipt)
+
     def test_base_sources_input_shape_and_version(self):
         # 原内部输入仍可读取。显式提供来源时不得混入另一主版本、tag 或缺失的摘要。
         for major in (17, 18):

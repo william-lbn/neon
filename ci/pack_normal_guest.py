@@ -43,13 +43,58 @@ def pinned_digest(value):
     return isinstance(value, str) and value.startswith("sha256:") and pinned_sha(value[7:], release.SHA256)
 
 
+def compact_profile(inputs):
+    """取自独立内核构建记录。实际注册表由同一源码锁的 Builder 和读盘器核准。"""
+    if "physical_kernel" not in inputs:
+        return None
+    kernel = inputs["physical_kernel"]
+    checksums = {"kernel_artifact_sha256", "kernel_config_sha256", "kernel_notes_sha256"}
+    if (not isinstance(kernel, dict) or set(kernel) != checksums | {"profile_id", "kernel_release"}
+            or not all(pinned_sha(kernel[name], release.SHA256) for name in checksums)
+            or kernel["kernel_artifact_sha256"] != inputs["kernel_sha256"]):
+        raise ValueError("Compact kernel identity differs from the selected boot artifact")
+    profile, version = kernel["profile_id"], kernel["kernel_release"]
+    # 只限定协议族。具体版本和内核字节由 AutoScaling 同源校验，站点不维护第二份注册表。
+    if (not isinstance(profile, str)
+            or not re.fullmatch(r"neon-linux-[a-z0-9._-]+-dsga-compact-fixed-v[1-9][0-9]*", profile)
+            or not isinstance(version, str) or not re.fullmatch(r"[a-zA-Z0-9._+-]+", version)):
+        raise ValueError("Invalid Compact kernel profile or release")
+    if ("ordinary_guard" in inputs or "runtime_elf_sha256" not in inputs
+            or "base_sources" not in inputs
+            or inputs["guest_autoscaling_source"] != release.LOCK["autoscaling_commit"]):
+        raise ValueError("Compact requires the locked Builder source, base origins and all runtime ELF pins")
+    return profile
+
+
+def kernel_arguments(inputs, tag):
+    """生成同一配置的装盘和独立读盘参数，普通路径不传任何覆盖项。"""
+    if "physical_kernel" not in inputs:
+        return {}, []
+    if release.DSGA_VERSION.fullmatch(tag):
+        raise ValueError("Compact cannot use the ordinary release tag")
+    profile = inputs["physical_kernel"]["profile_id"]
+    return {"PHYSICAL_KERNEL_PROFILE": profile}, ["--physical-kernel-profile", profile]
+
+
+def check_kernel_readback(inputs, root):
+    """原始根盘读回必须与事先锁定的五个字段完全一致，不从盘内反推构建输入。"""
+    if "physical_kernel" not in inputs:
+        if "physical_kernel" in root:
+            raise ValueError("Unexpected physical kernel in ordinary readback")
+        return {}
+    if root.get("physical_kernel") != inputs["physical_kernel"]:
+        raise ValueError("Compact kernel readback differs from the independent build")
+    return {"physical_kernel_profile": root["physical_kernel"]["profile_id"], "physical_kernel": root["physical_kernel"]}
+
+
 def read_inputs(path):
     value = read_json(path.read_bytes())
     images = ("base_image", "disk_tools_image", "kernel_image")
     files = ("builder_sha256", "kernel_sha256", "postgres_elf_sha256")
     sources = ("neon_source", "guest_autoscaling_source")
     required = {*images, *files, *sources, "postgres_major"}
-    if (not isinstance(value, dict) or not required <= value.keys() <= required | {"runtime_elf_sha256", "ordinary_guard", "base_sources"}
+    optional = {"runtime_elf_sha256", "ordinary_guard", "base_sources", "physical_kernel"}
+    if (not isinstance(value, dict) or not required <= value.keys() <= required | optional
             or type(value["postgres_major"]) is not int or value["postgres_major"] not in (17, 18)):
         raise ValueError("Invalid normal Guest assembly inputs")
     for field in images:
@@ -67,6 +112,7 @@ def read_inputs(path):
             raise ValueError("Normal Guest runtime executables must each be independently pinned")
     if "base_sources" in value:
         normal_release.base_sources(value["base_sources"], "v" + str(value["postgres_major"]), release.LOCK["registry"])
+    compact_profile(value)
     if "ordinary_guard" in value:
         ordinary_guard.validate(value, pinned_sha, release.SHA, release.SHA256)
     return value
@@ -189,6 +235,7 @@ def assembly_receipt(directory, tag, inputs, pinned, postgres_source, packaging_
         "disk_sha256": disk_sha, "kernel_sha256": inputs["kernel_sha256"],
         "system_manifest_sha256": root["system_manifest_sha256"],
         "native_birth_manifest_sha256": root["native_birth_manifest_sha256"],
+        **check_kernel_readback(inputs, root),
         **({"runtime_elf_sha256": runtime} if runtime is not None else {}),
         **({"execution": execution} if execution is not None else {}),
         "files_sha256": {name: file_sha(directory / name) for name in paths},
@@ -207,6 +254,9 @@ def retain_root_bindings(disk, candidate, receipt):
             shutil.copyfileobj(source, target)
         if not staged.stat().st_size or file_sha(staged) != receipt.get(key):
             raise ValueError(f"Guest binding material differs from independent root readback: {name}")
+        if name == "dsga-normal-system-source.json" and "physical_kernel" in receipt:
+            if read_json(staged.read_bytes()).get("kernel") != receipt["physical_kernel"]:
+                raise ValueError("Compact System3 kernel differs from the retained root receipt")
 
 
 @contextmanager
@@ -235,6 +285,7 @@ def pack(args):
     repository, separator, tag = args.tag.rpartition(":")
     if not separator or not IMAGE_NAME.fullmatch(repository) or not IMAGE_TAG.fullmatch(tag):
         raise ValueError("Guest archive must use an explicit OCI repository and tag")
+    kernel_args, kernel_readback_args = kernel_arguments(inputs, tag)
     major = inputs["postgres_major"]
     root = dsga_release.ROOT
     lock = release.LOCK
@@ -308,6 +359,7 @@ def pack(args):
             "BUILD_PLAN_SHA256": pinned["build_plan_sha256"], "PACKAGE_LOCK_SHA256": pinned["ordinary_package_lock_sha256"],
             "VM_BUILDER_SHA256": inputs["builder_sha256"], "POSTGRES_MAJOR": str(major),
             "POSTGRES_SHA256": inputs["postgres_elf_sha256"], **guard_args,
+            **kernel_args,
         }, ("--target", "disk"))
         generated = disk / "ordinary-input-readback.json"
         if read_json(generated.read_bytes()) != read_json(builder_readback.read_bytes()):
@@ -335,6 +387,7 @@ def pack(args):
             "--builder-sha256", inputs["builder_sha256"], "--plan", str(plan), "--plan-sha256", pinned["build_plan_sha256"],
             "--base-sha256", inputs["base_image"].rsplit(":", 1)[1], "--postgres-major", str(major),
             "--postgres-sha256", inputs["postgres_elf_sha256"], *runtime_args,
+            *kernel_readback_args,
             "--output", str(candidate / "normal-readback.json"),
         ], check=True, cwd=scratch, env={**os.environ, "TMPDIR": str(scratch)})
         receipt = assembly_receipt(candidate, args.tag, inputs, pinned, postgres_source, packaging_source, disk_sha, execution)

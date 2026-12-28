@@ -212,6 +212,11 @@ def unpack(proof):
 
 def verify(proof, item, images, lock, neon_commit, execution):
     receipt, docs = unpack(proof)
+    # Compact 复用根盘格式，不能凭相同的格式和有效摘要进入普通版发行。
+    for record in (receipt, docs["assembly-inputs.json"], docs["normal-readback.json"].get("root")):
+        if isinstance(record, dict):
+            require({"physical_kernel", "physical_kernel_profile"}.isdisjoint(record),
+                    "explicit physical kernel cannot be released as an ordinary Guest")
     version = item["name"].removeprefix("vm-compute-node-")
     require(version in VERSIONS, "is only supported for PG17 and PG18")
     major = int(version[1:])

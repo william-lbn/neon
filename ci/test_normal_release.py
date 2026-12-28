@@ -210,6 +210,19 @@ class NormalReleaseTests(unittest.TestCase):
             proof["documents"][filename] = raw
             self.mutate("assembly-receipt.json", lambda receipt: receipt["files_sha256"].update({filename: hashlib.sha256(raw.encode()).hexdigest()}), version)
 
+    def test_ordinary_release_rejects_compact_even_after_rehash(self):
+        disk = self.images["vm-compute-node-v18"]["guest_disk"]
+        original = copy.deepcopy(self.proof())
+        for filename, mutate in (
+            ("assembly-receipt.json", lambda doc: doc.update(physical_kernel_profile="compact")),
+            ("assembly-inputs.json", lambda doc: doc.update(physical_kernel={})),
+            ("normal-readback.json", lambda doc: doc["root"].update(physical_kernel={})),
+        ):
+            disk["normal_guest"] = copy.deepcopy(original)
+            self.mutate(filename, mutate)
+            with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, "explicit physical kernel"):
+                self.base.manifest()
+
     def test_ordinary_lock_requires_the_original_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             candidate = Path(tmp) / "package.json"

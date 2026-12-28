@@ -15,6 +15,7 @@ ARG POSTGRES_SHA256
 ARG ORDINARY_GUARD_SHA256=""
 ARG BASE_GUARD_SHA256=""
 ARG LFC_SHA256=""
+ARG PHYSICAL_KERNEL_PROFILE=""
 
 USER root
 COPY --from=guest-base / /rootdisk/
@@ -60,7 +61,12 @@ RUN --network=none --mount=type=bind,source=.,target=/guest-build-input,readonly
         --normal-ordinary-package-lock=/input/package-lock.json \
         --normal-ordinary-package-lock-sha256="$PACKAGE_LOCK_SHA256" \
         --normal-ordinary-input-root=/input/ordinary-sources > /out/ordinary-input-readback.json; \
-    /input/vm-builder --target-arch=linux/amd64 --system-mode=normal-split-v3 \
+    set --; \
+    if [ -n "$PHYSICAL_KERNEL_PROFILE" ]; then \
+        test -z "$ORDINARY_GUARD_SHA256$BASE_GUARD_SHA256$LFC_SHA256"; \
+        set -- "--normal-physical-kernel-profile=$PHYSICAL_KERNEL_PROFILE"; \
+    fi; \
+    /input/vm-builder --target-arch=linux/amd64 --system-mode=normal-split-v3 "$@" \
         --normal-manifest-root=/rootdisk --normal-build-plan=/input/build-plan.json \
         --normal-ordinary-controls-version=2 --normal-ordinary-package-lock=/input/package-lock.json \
         --normal-native-birth-version=1 --normal-native-pg-major="$POSTGRES_MAJOR" \

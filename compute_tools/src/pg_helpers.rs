@@ -335,7 +335,74 @@ pub fn wait_for_postgres(pg: &mut Child, pgdata: &Path) -> Result<()> {
 pub(crate) fn wait_for_postgres_by(
     pgdata: &Path,
     pid: u32,
+    poll_exit: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<()> {
+    // Runner log timestamps can include buffering after a failed start. Measure
+    // the actual wait in this process and preserve the original error for cleanup.
+    let mut timing = ReadinessTiming::new(Instant::now());
+    let result = poll_postgres_readiness(pgdata, pid, poll_exit, &mut timing);
+    let outcome = if result.is_ok() {
+        "ready"
+    } else {
+        timing.failure
+    };
+    info!(
+        outcome,
+        total_us = timing.entered.elapsed().as_micros() as u64,
+        watch_setup_us = timing.watch_setup_us,
+        first_pid_file_us = timing.first_pid_file_us,
+        pid_owner_matches = timing.pid_owner_matches,
+        wait_limit_us = POSTGRES_WAIT_TIMEOUT.as_micros() as u64,
+        "PostgreSQL readiness wait finished"
+    );
+    result
+}
+
+struct ReadinessTiming {
+    entered: Instant,
+    watch_setup_us: Option<u64>,
+    first_pid_file_us: Option<u64>,
+    pid_owner_matches: Option<bool>,
+    failure: &'static str,
+}
+
+impl ReadinessTiming {
+    fn new(entered: Instant) -> Self {
+        Self {
+            entered,
+            watch_setup_us: None,
+            first_pid_file_us: None,
+            pid_owner_matches: None,
+            failure: "watch_setup",
+        }
+    }
+
+    // Both offsets use the same origin. Opening a file says nothing about its
+    // contents, the identity of its owner, or whether SQL is available.
+    fn observe_file(&mut self, now: Instant) {
+        self.first_pid_file_us
+            .get_or_insert_with(|| now.duration_since(self.entered).as_micros() as u64);
+    }
+}
+
+// A notification only means "read the current file again". Retain one pending
+// wakeup even when the watcher outpaces a CPU-limited Compute. Consuming it
+// before reading the file lets changes during the read queue the next wakeup.
+fn readiness_notifications() -> (impl Fn() + Send + 'static, std::sync::mpsc::Receiver<()>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let wake = move || {
+        // Full means a read is pending. Disconnected means the waiter is gone.
+        // Never block a watcher callback, including during watcher shutdown.
+        let _ = tx.try_send(());
+    };
+    (wake, rx)
+}
+
+fn poll_postgres_readiness(
+    pgdata: &Path,
+    pid: u32,
     mut poll_exit: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+    timing: &mut ReadinessTiming,
 ) -> Result<()> {
     let pid_path = pgdata.join("postmaster.pid");
 
@@ -351,10 +418,8 @@ pub(crate) fn wait_for_postgres_by(
     // watch the file instead. We also wake up every 100 ms to poll, just in
     // case we miss some events for some reason. Not strictly necessary, but
     // better safe than sorry.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let watcher_res = notify::recommended_watcher(move |res| {
-        let _ = tx.send(res);
-    });
+    let (wake, rx) = readiness_notifications();
+    let watcher_res = notify::recommended_watcher(move |_| wake());
     let (mut watcher, rx): (Box<dyn Watcher>, _) = match watcher_res {
         Ok(watcher) => (Box::new(watcher), rx),
         Err(e) => {
@@ -363,18 +428,13 @@ pub(crate) fn wait_for_postgres_by(
                     // docker on m1 macs does not support recommended_watcher
                     // but return "Function not implemented (os error 38)"
                     // see https://github.com/notify-rs/notify/issues/423
-                    let (tx, rx) = std::sync::mpsc::channel();
+                    let (wake, rx) = readiness_notifications();
 
                     // let's poll it faster than what we check the results for (100ms)
                     let config =
                         notify::Config::default().with_poll_interval(Duration::from_millis(50));
 
-                    let watcher = notify::PollWatcher::new(
-                        move |res| {
-                            let _ = tx.send(res);
-                        },
-                        config,
-                    )?;
+                    let watcher = notify::PollWatcher::new(move |_| wake(), config)?;
 
                     (Box::new(watcher), rx)
                 }
@@ -386,32 +446,36 @@ pub(crate) fn wait_for_postgres_by(
     watcher.watch(pgdata, RecursiveMode::NonRecursive)?;
 
     let started_at = Instant::now();
+    timing.watch_setup_us = Some(started_at.duration_since(timing.entered).as_micros() as u64);
     let mut postmaster_pid_seen = false;
     loop {
+        timing.failure = "process_probe";
         if let Some(status) = poll_exit()? {
+            timing.failure = "process_exit";
             // Postgres exited, that is not what we expected, bail out earlier.
             // Keep both normal exits and the Unix signal in configure diagnostics.
             bail!("Postgres exited unexpectedly ({status})");
         }
 
-        let res = rx.recv_timeout(Duration::from_millis(100));
-        debug!("woken up by notify: {res:?}");
-        // If there are multiple events in the channel already, we only need to be
-        // check once. Swallow the extra events before we go ahead to check the
-        // pid file.
-        while let Ok(res) = rx.try_recv() {
-            debug!("swallowing extra event: {res:?}");
+        let interval = Duration::from_millis(100);
+        if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(interval) {
+            // A closed channel returns immediately. Keep polling the real file
+            // without spinning on the CPU needed by the postmaster.
+            std::thread::sleep(interval);
         }
 
         // Check that we can open pid file first.
         if let Ok(file) = File::open(&pid_path) {
             if !postmaster_pid_seen {
+                timing.observe_file(Instant::now());
+                timing.failure = "watch_pid_file";
                 debug!("postmaster.pid appeared");
                 watcher.unwatch(pgdata)?;
                 watcher.watch(&pid_path, RecursiveMode::NonRecursive)?;
                 postmaster_pid_seen = true;
             }
 
+            timing.failure = "read_pid_file";
             let mut lines = BufReader::new(file).lines();
             let owner = lines.next().transpose()?;
             let last_line = lines.last();
@@ -424,11 +488,16 @@ pub(crate) fn wait_for_postgres_by(
                 // Now Postgres is ready to accept connections
                 if status == "ready" {
                     // 旧目录内的 ready 不代表这次启动成功。再次检查退出与通知的竞态。
+                    timing.failure = "identity_mismatch";
+                    timing.pid_owner_matches = Some(false);
                     anyhow::ensure!(
                         owner.as_deref().and_then(|line| line.trim().parse::<u32>().ok()) == Some(pid),
                         "postmaster.pid does not belong to the starting process"
                     );
+                    timing.pid_owner_matches = Some(true);
+                    timing.failure = "process_probe";
                     if let Some(status) = poll_exit()? {
+                        timing.failure = "process_exit";
                         bail!("Postgres exited unexpectedly ({status})");
                     }
                     break;
@@ -439,6 +508,7 @@ pub(crate) fn wait_for_postgres_by(
         // Give up after POSTGRES_WAIT_TIMEOUT.
         let duration = started_at.elapsed();
         if duration >= POSTGRES_WAIT_TIMEOUT {
+            timing.failure = "timeout";
             bail!("timed out while waiting for Postgres to start");
         }
     }
@@ -666,6 +736,42 @@ pub fn postgres_conf_for_db(connstr: &url::Url, dbname: &str) -> Result<Config> 
 mod tests {
     use super::wait_for_postgres;
     use std::process::Command;
+
+    #[test]
+    fn readiness_coalesces_bursts_and_rearms_before_read() {
+        use std::sync::mpsc::TryRecvError;
+
+        let (wake, rx) = super::readiness_notifications();
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        for _ in 0..2048 {
+            wake();
+        }
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        // A change during the previous file read must still wake the next pass.
+        wake();
+        wake();
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        drop(rx);
+        wake();
+    }
+
+    #[test]
+    fn readiness_records_first_file_observation_once() {
+        use super::{Duration, Instant, ReadinessTiming};
+
+        let begin = Instant::now();
+        let mut timing = ReadinessTiming::new(begin);
+        assert_eq!(timing.first_pid_file_us, None);
+        timing.observe_file(begin + Duration::from_micros(125));
+        timing.observe_file(begin + Duration::from_micros(400));
+        assert_eq!(timing.first_pid_file_us, Some(125));
+
+        let mut immediate = ReadinessTiming::new(begin);
+        immediate.observe_file(begin);
+        assert_eq!(immediate.first_pid_file_us, Some(0));
+    }
 
     fn groups(bytes: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
         let mut output = Vec::new();
