@@ -109,7 +109,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: william-lbn/autoscaling/.github/workflows/dockerhub.yml@bb5758298b8be9123d7a8da491a53ad81bbe5218
+    uses: william-lbn/autoscaling/.github/workflows/dockerhub.yml@7d9d3b570a9f9612fc92dad0f31062ca5a371c81
     with:
       tag: ${{ needs.prepare.outputs.tag }}
       arch: ${{ inputs.arch || 'amd64' }}
