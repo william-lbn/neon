@@ -111,12 +111,19 @@ struct ProxyCliArgs {
         default_value = "http://localhost:3000/authenticate_proxy_request/"
     )]
     auth_endpoint: String,
+    /// Opt into the trusted control-plane TCP password login and resume protocol.
+    #[clap(long)]
+    dsga_sql_wake: bool,
+    /// Dedicated PEM trust roots for the configured HTTPS control-plane origin.
+    #[clap(long, requires = "dsga_sql_wake")]
+    dsga_sql_wake_ca: Option<PathBuf>,
     /// JWT used to connect to control plane.
     #[clap(
         long,
         value_name = "JWT",
         default_value = "",
-        env = "NEON_PROXY_TO_CONTROLPLANE_TOKEN"
+        env = "NEON_PROXY_TO_CONTROLPLANE_TOKEN",
+        hide_env_values = true
     )]
     control_plane_token: Arc<str>,
     /// if this is not local proxy, this toggles whether we accept jwt or passwords for http
@@ -779,11 +786,44 @@ fn build_config(args: &ProxyCliArgs) -> anyhow::Result<&'static ProxyConfig> {
 fn build_auth_backend(
     args: &ProxyCliArgs,
 ) -> anyhow::Result<Either<&'static auth::Backend<'static, ()>, &'static ConsoleRedirectBackend>> {
+    ensure!(
+        !args.dsga_sql_wake || matches!(args.auth_backend, AuthBackendType::ControlPlane),
+        "DSGA SQL wake requires the control-plane backend"
+    );
     match &args.auth_backend {
         AuthBackendType::ControlPlane => {
             let wake_compute_cache_config: CacheOptions = args.wake_compute_cache.parse()?;
             let project_info_cache_config: ProjectInfoCacheOptions =
                 args.project_info_cache.parse()?;
+            let (endpoint, wake_timeout) = if args.dsga_sql_wake {
+                ensure!(
+                    !args.is_private_access_proxy
+                        && matches!(args.proxy_protocol_v2, ProxyProtocolV2::Rejected),
+                    "DSGA SQL wake requires IP allowlist enforcement on the direct TCP peer"
+                );
+                ensure!(
+                    project_info_cache_config.size == 0
+                        && wake_compute_cache_config.size == Some(0),
+                    "DSGA SQL wake requires both project-info and wake-compute caches disabled"
+                );
+                let ca = args
+                    .dsga_sql_wake_ca
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("DSGA SQL wake requires a dedicated CA"))?;
+                let (endpoint, timeout) =
+                    control_plane::client::cplane_proxy_v1::dsga::trusted_endpoint(
+                        &args.auth_endpoint,
+                        ca,
+                        &args.control_plane_token,
+                        env::var("NEON_SQL_CONNECT_TIMEOUT_SECONDS").ok().as_deref(),
+                    )?;
+                (endpoint, Some(timeout))
+            } else {
+                (
+                    http::Endpoint::new(args.auth_endpoint.parse()?, http::new_client()),
+                    None,
+                )
+            };
 
             info!("Using NodeInfoCache (wake_compute) with options={wake_compute_cache_config:?}");
             info!(
@@ -812,10 +852,6 @@ fn build_auth_backend(
             )));
             tokio::spawn(locks.garbage_collect_worker());
 
-            let url: crate::url::ApiUrl = args.auth_endpoint.parse()?;
-
-            let endpoint = http::Endpoint::new(url, http::new_client());
-
             let mut wake_compute_rps_limit = args.wake_compute_limit.clone();
             RateBucketInfo::validate(&mut wake_compute_rps_limit)?;
             let wake_compute_endpoint_rate_limiter =
@@ -827,6 +863,7 @@ fn build_auth_backend(
                 caches,
                 locks,
                 wake_compute_endpoint_rate_limiter,
+                wake_timeout,
             );
 
             let api = control_plane::client::ControlPlaneClient::ProxyV1(api);
@@ -906,6 +943,7 @@ fn build_auth_backend(
                 caches,
                 locks,
                 wake_compute_endpoint_rate_limiter,
+                None,
             );
 
             let backend = ConsoleRedirectBackend::new(url, api);

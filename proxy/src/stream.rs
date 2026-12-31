@@ -43,6 +43,18 @@ impl<S> PqStream<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PqStream<S> {
+    /// Before a password prompt or after a completed exchange, wait for
+    /// the server. Abort on EOF or premature messages, without a probe. A
+    /// pending read is cancel-safe and cannot consume later query bytes.
+    pub(crate) async fn startup_interrupted(&mut self) -> io::Error {
+        let mut byte = [0_u8; 1];
+        match tokio::io::AsyncReadExt::read(&mut self.stream, &mut byte).await {
+            Ok(0) => io::ErrorKind::UnexpectedEof.into(),
+            Ok(_) => io::ErrorKind::InvalidData.into(),
+            Err(e) => e,
+        }
+    }
+
     /// Construct a new libpq protocol wrapper and read the first startup message.
     ///
     /// This is not cancel safe.

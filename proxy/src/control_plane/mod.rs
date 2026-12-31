@@ -162,6 +162,15 @@ impl EndpointAccessControl {
 /// This will allocate per each call, but the http requests alone
 /// already require a few allocations, so it should be fine.
 pub(crate) trait ControlPlaneApi {
+    /// Only interactive password logins may negotiate a generation-bound wake.
+    async fn fresh_login(
+        &self,
+        _ctx: &RequestContext,
+        _info: &ComputeUserInfo,
+    ) -> Result<Option<client::cplane_proxy_v1::dsga::Login<'_>>, errors::GetAuthInfoError> {
+        Ok(None)
+    }
+
     async fn get_role_access_control(
         &self,
         ctx: &RequestContext,

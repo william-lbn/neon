@@ -220,10 +220,32 @@ async fn auth_quirks(
 
     debug!("fetching authentication info and allowlists");
 
-    let access_controls = api
-        .get_endpoint_access_control(ctx, &info.endpoint, &info.user)
-        .await?;
+    // A ticket, verifier and network policy must come from one fresh reply.
+    // Neither this login nor its ticket is ever stored in a shared cache.
+    let fresh = tokio::select! {
+        biased;
+        login = api.fresh_login(ctx, &info) => login?,
+        err = client.startup_interrupted() => return Err(err.into()),
+    };
+    let (access_controls, fresh_role, pending) = match fresh {
+        Some(login) => (login.endpoint, Some(login.role), login.pending),
+        None => (
+            api.get_endpoint_access_control(ctx, &info.endpoint, &info.user)
+                .await?,
+            None,
+            None,
+        ),
+    };
 
+    if pending.is_some()
+        && !control_plane::client::cplane_proxy_v1::dsga::direct_ip_enforced(
+            config.ip_allowlist_check_enabled,
+            config.is_vpc_acccess_proxy,
+            ctx.extra().is_some(),
+        )
+    {
+        return Err(auth::AuthError::NetworkNotAllowed);
+    }
     access_controls.check(
         ctx,
         config.ip_allowlist_check_enabled,
@@ -232,9 +254,13 @@ async fn auth_quirks(
 
     access_controls.connection_attempt_rate_limit(ctx, &info.endpoint, &endpoint_rate_limiter)?;
 
-    let role_access = api
-        .get_role_access_control(ctx, &info.endpoint, &info.user)
-        .await?;
+    let role_access = match fresh_role {
+        Some(role) => role,
+        None => {
+            api.get_role_access_control(ctx, &info.endpoint, &info.user)
+                .await?
+        }
+    };
 
     let secret = if let Some(secret) = role_access.secret {
         secret
@@ -246,7 +272,7 @@ async fn auth_quirks(
         AuthSecret::Scram(scram::ServerSecret::mock(rand::random()))
     };
 
-    match authenticate_with_secret(
+    let credentials = authenticate_with_secret(
         ctx,
         secret,
         info,
@@ -255,11 +281,11 @@ async fn auth_quirks(
         allow_cleartext,
         config,
     )
-    .await
-    {
-        Ok(keys) => Ok(keys),
-        Err(e) => Err(e),
+    .await?;
+    if let Some(wake) = pending {
+        wake.after_password(ctx, &credentials, client).await?;
     }
+    Ok(credentials)
 }
 
 async fn authenticate_with_secret(

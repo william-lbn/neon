@@ -1,5 +1,7 @@
 //! Production console backend.
 
+pub(crate) mod dsga;
+
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -44,6 +46,7 @@ pub struct NeonControlPlaneClient {
     pub(crate) wake_compute_endpoint_rate_limiter: Arc<WakeComputeRateLimiter>,
     // put in a shared ref so we don't copy secrets all over in memory
     jwt: Arc<str>,
+    dsga_timeout: Option<std::time::Duration>,
 }
 
 impl NeonControlPlaneClient {
@@ -54,6 +57,7 @@ impl NeonControlPlaneClient {
         caches: &'static ApiCaches,
         locks: &'static ApiLocks<EndpointCacheKey>,
         wake_compute_endpoint_rate_limiter: Arc<WakeComputeRateLimiter>,
+        dsga_timeout: Option<std::time::Duration>,
     ) -> Self {
         Self {
             endpoint,
@@ -61,6 +65,7 @@ impl NeonControlPlaneClient {
             locks,
             wake_compute_endpoint_rate_limiter,
             jwt,
+            dsga_timeout,
         }
     }
 
@@ -176,6 +181,10 @@ impl NeonControlPlaneClient {
                 }
             };
 
+            // The legacy, cancel and non-password paths never negotiate tickets.
+            if body.dsga_wake_ticket.is_some() {
+                return Err(GetAuthInfoError::BadSecret);
+            }
             let secret = if body.role_secret.is_empty() {
                 None
             } else {
@@ -509,13 +518,10 @@ fn parse_body<T: for<'a> serde::Deserialize<'a>>(
         return Ok(serde_json::from_slice(&body).map_err(std::io::Error::other)?);
     }
 
-    // Log plaintext to be able to detect, whether there are some cases not covered by the error struct.
-    info!("response_error plaintext: {:?}", body);
-
     // Don't throw an error here because it's not as important
     // as the fact that the request itself has failed.
-    let mut body = serde_json::from_slice(&body).unwrap_or_else(|e| {
-        warn!("failed to parse error body: {e}");
+    let mut body = serde_json::from_slice(&body).unwrap_or_else(|_| {
+        warn!("failed to parse control plane error response");
         Box::new(ControlPlaneErrorMessage {
             error: "reason unclear (malformed error message)".into(),
             http_status_code: status,
@@ -524,7 +530,7 @@ fn parse_body<T: for<'a> serde::Deserialize<'a>>(
     });
     body.http_status_code = status;
 
-    warn!("console responded with an error ({status}): {body:?}");
+    warn!("console responded with an error ({status})");
     Err(ControlPlaneError::Message(body))
 }
 

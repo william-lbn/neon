@@ -188,8 +188,8 @@ impl<'de> serde::de::Deserialize<'de> for IpPattern {
             where
                 E: serde::de::Error,
             {
-                Ok(parse_ip_pattern(v).unwrap_or_else(|e| {
-                    warn!("Cannot parse ip pattern {v}: {e}");
+                Ok(parse_ip_pattern(v).unwrap_or_else(|_| {
+                    warn!("Invalid control plane IP pattern");
                     IpPattern::None
                 }))
             }

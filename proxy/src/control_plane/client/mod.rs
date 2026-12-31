@@ -38,6 +38,18 @@ pub enum ControlPlaneClient {
 }
 
 impl ControlPlaneApi for ControlPlaneClient {
+    async fn fresh_login(
+        &self,
+        ctx: &RequestContext,
+        info: &ComputeUserInfo,
+    ) -> Result<Option<cplane_proxy_v1::dsga::Login<'_>>, errors::GetAuthInfoError> {
+        match self {
+            Self::ProxyV1(api) => api.fresh_login(ctx, info).await,
+            #[cfg(any(test, feature = "testing"))]
+            _ => Ok(None),
+        }
+    }
+
     async fn get_role_access_control(
         &self,
         ctx: &RequestContext,

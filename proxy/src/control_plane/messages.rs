@@ -252,6 +252,11 @@ pub(crate) struct UserFacingMessage {
 #[derive(Deserialize)]
 pub(crate) struct GetEndpointAccessControl {
     pub(crate) role_secret: Box<str>,
+    #[serde(
+        default,
+        deserialize_with = "super::client::cplane_proxy_v1::dsga::read_ticket"
+    )]
+    pub(crate) dsga_wake_ticket: Option<super::client::cplane_proxy_v1::dsga::Ticket>,
 
     pub(crate) project_id: Option<ProjectIdInt>,
     pub(crate) account_id: Option<AccountIdInt>,
