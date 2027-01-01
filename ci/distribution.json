@@ -1,7 +1,7 @@
 {
   "registry": "docker.io/williamluckyli",
   "autoscaling_repository": "william-lbn/autoscaling",
-  "autoscaling_commit": "3ef4e8a0de50d83d4c8011618b244f5aedde15ef",
+  "autoscaling_commit": "37ac7bfb540b89aa9ae1fe20c0f43eca93713aef",
   "control_plane": {
     "repository": "william-lbn/control-plane",
     "commit": "713ea5aba9a167074621674618e0d41b84ddac74",
