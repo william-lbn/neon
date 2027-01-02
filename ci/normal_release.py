@@ -12,6 +12,20 @@ DOCUMENTS = {"assembly-inputs.json", "base-provenance.json", "ordinary-input-rea
 HASH = re.compile(r"[a-f0-9]{64}")
 
 
+def ordinary_vector_config(template: bytes) -> bytes:
+    """Render only the ordinary controls v2 data directory, as vm-builder does.
+
+    Collector policy stays in the locked autoscaling source. Inventory creation
+    independently compares the whole file against the embedded builder asset.
+    """
+    marker = b"data_dir: /tmp\n"
+    if (marker not in template.splitlines(keepends=True) or template.count(marker) != 1
+            or sum(line.lstrip().startswith(b"data_dir:") for line in template.splitlines()) != 1
+            or not template.endswith(b"\n") or b"\x00" in template or len(template) + 32 > 64 * 1024):
+        raise ValueError("Normal Guest vector template differs from the controls v2 contract")
+    return template.replace(marker, b"data_dir: /run/neon-ordinary/logs\n", 1)
+
+
 def require(condition, message):
     if not condition:
         raise ValueError("Normal Guest " + message)

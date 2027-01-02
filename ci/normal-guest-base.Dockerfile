@@ -116,6 +116,11 @@ RUN --network=none set -eu; \
     for dir in /neonvm /neonvm/config; do \
         test -d "$dir"; test ! -L "$dir"; \
     done; \
+    metrics=/neonvm/config/vector.yaml; \
+    test ! -L "$metrics"; \
+    if [ -e "$metrics" ]; then \
+        test -f "$metrics"; test "$("$bb" stat -c '%u:%g:%h' "$metrics")" = 0:0:1; \
+    fi; \
     clock=/neonvm/config/chrony.conf; \
     test ! -L "$clock"; \
     if [ -e "$clock" ]; then \
@@ -125,6 +130,7 @@ RUN --network=none set -eu; \
 COPY --chown=0:0 --chmod=0755 --from=daemon /neonvmd /neonvm/bin/neonvmd
 COPY --chown=0:0 --chmod=4755 --from=daemon /dsga-resource-guard /neonvm/bin/dsga-resource-guard
 COPY --chown=0:0 --chmod=0644 chrony.conf /neonvm/config/chrony.conf
+COPY --chown=0:0 --chmod=0644 vector.yaml /neonvm/config/vector.yaml
 
 LABEL org.opencontainers.image.revision="${NEON_SOURCE}" \
       io.neon.pg.major="${POSTGRES_MAJOR}" \

@@ -15,6 +15,28 @@ import test_release
 
 
 class GuestBaseTests(unittest.TestCase):
+    def test_vector_preserves_collector_policy(self):
+        policy = b"sources:\n  slow:\n    scrape_interval_secs: 17\n"
+        self.assertEqual(normal.ordinary_vector_config(b"---\ndata_dir: /tmp\n" + policy),
+                         b"---\ndata_dir: /run/neon-ordinary/logs\n" + policy)
+
+    def test_vector_rejects_unknown_or_ambiguous_input(self):
+        header = b"data_dir: /tmp\n"
+        for bad in (b"", b"data_dir: /var/tmp\n", header * 2, header + b"data_dir: /var/log\n", header + b"\0\n"):
+            with self.subTest(template=bad), self.assertRaises(ValueError):
+                normal.ordinary_vector_config(bad)
+
+    def test_vector_is_bound_before_base_export(self):
+        root = Path(__file__).resolve().parent
+        script = (root / "build-normal-guest-release.sh").read_text()
+        rule = 'cat-file blob "$auto:vm-builder/files/vector.yaml"'
+        self.assertLess(script.index(rule), script.index("normal_release.ordinary_vector_config"))
+        self.assertLess(script.index("normal_release.ordinary_vector_config"), script.index("--file ci/normal-guest-base.Dockerfile"))
+        recipe = (root / "normal-guest-base.Dockerfile").read_text()
+        install = "COPY --chown=0:0 --chmod=0644 vector.yaml /neonvm/config/vector.yaml"
+        self.assertEqual(recipe.count(install), 1)
+        self.assertLess(recipe.index('test ! -L "$metrics"'), recipe.index(install))
+
     def test_base_clock_comes_from_locked_builder(self):
         root = Path(__file__).resolve().parent
         script = (root / "build-normal-guest-release.sh").read_text()

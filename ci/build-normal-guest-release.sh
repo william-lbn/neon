@@ -132,6 +132,16 @@ auto=$(jq -er .guest_autoscaling_source "$stage/inputs.json")
 [[ "$(git -C "$autoscaling" --no-replace-objects rev-parse HEAD)" == "$auto" ]]
 git -C "$autoscaling" --no-replace-objects cat-file blob "$auto:vm-builder/files/normal-split/chrony.conf" > "$stage/base-context/chrony.conf"
 [[ "$(sha256sum "$stage/base-context/chrony.conf" | cut -d' ' -f1)" == "6fb61adcfb9123338e0a4fc3c0d604a491dc2d310a1e4134f017c8faf7388f59" ]]
+# Both configuration files must predate the immutable base digest.
+git -C "$autoscaling" --no-replace-objects cat-file blob "$auto:vm-builder/files/vector.yaml" > "$stage/vector.source"
+python3 -IBS - "$stage/vector.source" "$stage/base-context/vector.yaml" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path("ci").resolve(strict=True)))
+import normal_release
+with Path(sys.argv[2]).open("xb") as out:
+    out.write(normal_release.ordinary_vector_config(Path(sys.argv[1]).read_bytes()))
+PY
 mkdir -m 0700 -- "$stage/publish"
 docker buildx build --builder "$buildx" --platform linux/amd64 --network=none --provenance=false \
   --build-arg "CARRIER_IMAGE=$(jq -er .carrier "$stage/base-sources.json")" \
